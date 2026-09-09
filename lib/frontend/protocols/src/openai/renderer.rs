@@ -324,7 +324,7 @@ mod k3_description_policy_tests {
 #[cfg(test)]
 mod parity_cpu_production_adapter_tests {
     use super::*;
-    use crate::engines::ValidateRequest;
+    use crate::ValidateRequest;
     use dynamo_renderer::OAIPromptFormatter;
     use serde_json::json;
 
