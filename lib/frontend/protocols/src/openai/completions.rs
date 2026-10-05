@@ -655,6 +655,7 @@ impl NvCreateCompletionRequest {
         // none for stream
         // none for stream_options
         validate::validate_max_logprobs("Logprobs", self.inner.logprobs, max_logprobs)?;
+        validate::validate_kimi_k3_no_logprobs(self.inner.logprobs.map(|_| "logprobs"))?;
         // none for echo
         validate::validate_stop(&self.inner.stop)?;
         if let Some(stop_token_ids) = self.get_stop_token_ids() {
