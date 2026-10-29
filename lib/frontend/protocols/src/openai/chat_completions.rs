@@ -828,6 +828,13 @@ impl NvCreateChatCompletionRequest {
             return normalized.validate_with_max_top_logprobs(max_top_logprobs);
         }
         validate::validate_no_unsupported_fields(&self.unsupported_fields)?;
+        validate::validate_kimi_k3_immutable_params(
+            self.inner.temperature,
+            self.inner.top_p,
+            self.inner.presence_penalty,
+            self.inner.frequency_penalty,
+            self.inner.n,
+        )?;
         validate::validate_guided_decoding(self)?;
         validate::validate_chat_template_args(self.chat_template_args.as_ref())?;
         validate::validate_messages(&self.inner.messages)?;

@@ -614,6 +614,13 @@ impl NvCreateCompletionRequest {
     /// `max_logprobs` (the serving model's limit) instead of the default.
     pub fn validate_with_max_logprobs(&self, max_logprobs: u8) -> Result<(), anyhow::Error> {
         validate::validate_no_unsupported_fields(&self.unsupported_fields)?;
+        validate::validate_kimi_k3_immutable_params(
+            self.inner.temperature,
+            self.inner.top_p,
+            self.inner.presence_penalty,
+            self.inner.frequency_penalty,
+            self.inner.n,
+        )?;
         validate::validate_guided_decoding(self)?;
         validate::validate_model(&self.inner.model)?;
 
