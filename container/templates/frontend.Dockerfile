@@ -121,6 +121,7 @@ ENV PATH="/opt/dynamo/venv/bin:$PATH"
 COPY --chown=dynamo: --from=dynamo_base /opt/uv/bin/uv /opt/uv/bin/uvx /opt/uv/bin/
 ENV PATH=/opt/uv/bin:${PATH}
 COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+COPY --chmod=644 container/config/worker-selection-two-tier.yaml /etc/dynamo/worker-selection-two-tier.yaml
 
 # Create virtual environment
 RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
