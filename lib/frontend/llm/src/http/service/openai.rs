@@ -13613,3 +13613,103 @@ mod tests {
         assert!(response.inner.usage.is_none());
     }
 }
+
+#[cfg(test)]
+mod input_modality_protocol_tests {
+    use super::*;
+    use anyhow::Error;
+    use dynamo_frontend_protocols::Annotated;
+    use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+    use dynamo_model_card::local_model::runtime_config::INPUT_MODALITY_LIMITS_RUNTIME_KEY;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_preprocessor::OpenAIPreprocessor;
+    use dynamo_runtime::pipeline::{AsyncEngine, Context, ManyOut, Operator, SingleIn, async_trait};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingBackend(Arc<AtomicUsize>);
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+        for RecordingBackend
+    {
+        async fn generate(
+            &self,
+            _: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("test backend reached")
+        }
+    }
+    async fn actual_input_modality_rejection(
+        streaming: bool,
+        part: serde_json::Value,
+    ) -> (Error, usize) {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.runtime_config
+            .set_engine_specific(INPUT_MODALITY_LIMITS_RUNTIME_KEY, json!({"image":10}))
+            .unwrap();
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let next: Arc<
+            dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
+        > = Arc::new(RecordingBackend(calls.clone()));
+        let request:NvCreateChatCompletionRequest=serde_json::from_value(json!({"model":"test-model","stream":streaming,"messages":[{"role":"user","content":[part]}]})).unwrap();
+        let Err(error) =
+            Operator::generate(preprocessor.as_ref(), Context::new(request), next).await
+        else {
+            panic!("unsupported input passed admission")
+        };
+        (error, calls.load(Ordering::SeqCst))
+    }
+    #[tokio::test]
+    async fn actual_input_modality_preprocessor_error_maps_to400_before_stream_headers() {
+        for streaming in [false, true] {
+            for (modality, part) in [
+                (
+                    "audio",
+                    json!({"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}),
+                ),
+                (
+                    "audio",
+                    json!({"type":"audio_url","audio_url":{"url":"https://must-not-fetch.invalid/audio"}}),
+                ),
+                (
+                    "video",
+                    json!({"type":"video_url","video_url":{"url":"https://must-not-fetch.invalid/video"}}),
+                ),
+            ] {
+                let (error,calls)=actual_input_modality_rejection(streaming,part).await;
+                let response = ErrorMessage::from_anyhow(error, "Failed to generate completions");
+                assert_eq!(response.0, StatusCode::BAD_REQUEST);
+                assert!(
+                    response
+                        .1
+                        .message()
+                        .contains(&format!("does not support {modality}"))
+                );
+                assert_eq!(calls, 0);
+            }
+        }
+    }
+    #[test]
+    fn responses_unsupported_input_modalities_return400_before_dispatch() {
+        for streaming in [false, true] {
+            for part in [
+                json!({"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}),
+                json!({"type":"input_video","video_url":"https://must-not-fetch.invalid/video"}),
+                json!({"type":"audio_url","audio_url":{"url":"https://must-not-fetch.invalid/audio"}}),
+                json!({"type":"video_url","video_url":{"url":"https://must-not-fetch.invalid/video"}}),
+            ] {
+                let body=serde_json::to_vec(&json!({"model":"test-model","stream":streaming,"input":[{"role":"user","content":[part]}]})).unwrap();
+                let error = parse_json_request::<NvCreateResponse>("responses", &body).unwrap_err();
+                assert_eq!(error.0, StatusCode::BAD_REQUEST);
+                assert!(error.1.message().contains("deserialize"));
+            }
+        }
+    }
+}

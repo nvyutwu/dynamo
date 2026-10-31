@@ -218,6 +218,9 @@ pub const SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY: &str =
 pub const VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY: &str =
     "vllm_nemotron_video_processor_contract";
 
+/// Worker-reported per-prompt input limits by modality. Absence means unknown.
+pub const INPUT_MODALITY_LIMITS_RUNTIME_KEY: &str = "input_modality_limits";
+
 /// Worker-reported vLLM setting that makes multimodal cache identities depend
 /// on the active LoRA adapter. Missing and explicit `false` are equivalent.
 pub const VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY: &str = "vllm_enable_tower_connector_lora";
