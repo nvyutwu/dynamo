@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{
     GenerationState, OAIChatLikeRequest, OAIPromptFormatter, PromptRenderError, RenderedPrompt,
@@ -597,25 +597,106 @@ fn python_default_json(value: &Value) -> Result<String> {
     Ok(output)
 }
 
+struct NormalizedArgument {
+    key: String,
+    kind: &'static str,
+    text: String,
+}
+
 enum NormalizedArguments {
-    Object(Map<String, Value>),
+    Object(Vec<NormalizedArgument>),
     JsonBlock(String),
 }
 
-fn normalize_arguments(arguments: Option<&Value>) -> Result<NormalizedArguments> {
-    let Some(arguments) = arguments else {
-        return Ok(NormalizedArguments::Object(Map::new()));
-    };
-    match arguments {
-        Value::Null => Ok(NormalizedArguments::Object(Map::new())),
-        Value::Object(arguments) => Ok(NormalizedArguments::Object(arguments.clone())),
-        Value::String(arguments) if arguments.trim().is_empty() => {
-            Ok(NormalizedArguments::Object(Map::new()))
+/// Decode one JSON value while retaining its byte span. Used only for
+/// historical tool-call arguments, whose non-string literals are model text.
+fn decode_argument_value(source: &str, offset: &mut usize) -> Result<Value> {
+    let mut stream = serde_json::Deserializer::from_str(&source[*offset..]).into_iter::<Value>();
+    let value = stream.next().context("Missing JSON value")??;
+    *offset += stream.byte_offset();
+    Ok(value)
+}
+
+fn skip_argument_whitespace(source: &str, offset: &mut usize) {
+    while source
+        .as_bytes()
+        .get(*offset)
+        .is_some_and(|b| b" \t\r\n".contains(b))
+    {
+        *offset += 1;
+    }
+}
+
+/// Match encoding_k3.py: preserve exact nested/numeric literals and decode
+/// strings, preserve top-level order, and ignore bytes after the closing brace.
+fn parse_argument_object(source: &str) -> Result<Vec<NormalizedArgument>> {
+    let mut offset = 0;
+    skip_argument_whitespace(source, &mut offset);
+    if source.as_bytes().get(offset) != Some(&b'{') {
+        bail!("JSON arguments must be an object");
+    }
+    offset += 1;
+    skip_argument_whitespace(source, &mut offset);
+    let mut arguments = Vec::new();
+    if source.as_bytes().get(offset) == Some(&b'}') {
+        return Ok(arguments);
+    }
+    loop {
+        let key = decode_argument_value(source, &mut offset)?;
+        let key = key
+            .as_str()
+            .context("JSON argument key must be a string")?
+            .to_owned();
+        skip_argument_whitespace(source, &mut offset);
+        if source.as_bytes().get(offset) != Some(&b':') {
+            bail!("Missing JSON argument colon");
         }
-        Value::String(arguments) => match serde_json::from_str::<Value>(arguments) {
-            Ok(Value::Object(arguments)) => Ok(NormalizedArguments::Object(arguments)),
-            Ok(_) => bail!("Kimi K3 tool call arguments must be a JSON object"),
-            Err(_) => Ok(NormalizedArguments::JsonBlock(arguments.clone())),
+        offset += 1;
+        skip_argument_whitespace(source, &mut offset);
+        let start = offset;
+        let value = decode_argument_value(source, &mut offset)?;
+        let text = value
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| source[start..offset].to_owned());
+        arguments.push(NormalizedArgument {
+            key,
+            kind: xtml_type(&value),
+            text,
+        });
+        skip_argument_whitespace(source, &mut offset);
+        match source.as_bytes().get(offset) {
+            Some(b'}') => return Ok(arguments),
+            Some(b',') => {
+                offset += 1;
+                skip_argument_whitespace(source, &mut offset);
+            }
+            _ => bail!("Missing JSON argument delimiter"),
+        }
+    }
+}
+
+fn normalize_arguments(arguments: Option<&Value>) -> Result<NormalizedArguments> {
+    match arguments {
+        None | Some(Value::Null) => Ok(NormalizedArguments::Object(Vec::new())),
+        Some(Value::Object(values)) => Ok(NormalizedArguments::Object(
+            values
+                .iter()
+                .map(|(key, value)| {
+                    Ok(NormalizedArgument {
+                        key: key.clone(),
+                        kind: xtml_type(value),
+                        text: xtml_value(value)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        Some(Value::String(source)) if source.is_empty() => {
+            Ok(NormalizedArguments::Object(Vec::new()))
+        }
+        Some(Value::String(source)) => match parse_argument_object(source) {
+            Ok(arguments) => Ok(NormalizedArguments::Object(arguments)),
+            Err(_) => Ok(NormalizedArguments::JsonBlock(source.clone())),
         },
         _ => bail!("Kimi K3 tool call arguments must be an object or JSON object string"),
     }
@@ -746,16 +827,16 @@ fn render_assistant_segments(
                 close_tag(segments, "json");
             }
             NormalizedArguments::Object(arguments) => {
-                for (key, value) in arguments {
+                for argument in arguments {
                     open_tag(
                         segments,
                         "argument",
                         [
-                            ("key".to_string(), key),
-                            ("type".to_string(), xtml_type(&value).to_string()),
+                            ("key".to_string(), argument.key),
+                            ("type".to_string(), argument.kind.to_string()),
                         ],
                     );
-                    text(segments, xtml_value(&value)?);
+                    text(segments, argument.text);
                     close_tag(segments, "argument");
                 }
             }
@@ -2460,5 +2541,66 @@ mod tests {
             .insert("thinking".to_string(), Value::Bool(false));
         let prompt = fmt().render_prompt(&request).unwrap();
         assert_eq!(prompt.pending_segments(), 0);
+    }
+
+    #[test]
+    fn historical_argument_strings_preserve_literal_bytes_and_order() {
+        let source =
+            json!(r#"{"number":1e2,"nested":{ "unit" : "c" , "days" : 3 },"message":"a\nb"}"#);
+        let NormalizedArguments::Object(args) = normalize_arguments(Some(&source)).unwrap() else {
+            panic!("object expected");
+        };
+        assert_eq!(
+            args.iter().map(|arg| arg.key.as_str()).collect::<Vec<_>>(),
+            ["number", "nested", "message"]
+        );
+        assert_eq!(args[0].kind, "number");
+        assert_eq!(args[0].text, "1e2");
+        assert_eq!(args[1].kind, "object");
+        assert_eq!(args[1].text, r#"{ "unit" : "c" , "days" : 3 }"#);
+        assert_eq!(args[2].kind, "string");
+        assert_eq!(args[2].text, "a\nb");
+    }
+
+    #[test]
+    fn whitespace_argument_string_preserves_raw_json_block() {
+        for source in [" ", "\t\r\n", "[]", "null", "{broken"] {
+            let value = json!(source);
+            let NormalizedArguments::JsonBlock(raw) = normalize_arguments(Some(&value)).unwrap()
+            else {
+                panic!("raw block expected");
+            };
+            assert_eq!(raw, source);
+        }
+        let value = json!("");
+        let NormalizedArguments::Object(args) = normalize_arguments(Some(&value)).unwrap() else {
+            panic!("empty object expected");
+        };
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn historical_argument_literal_survives_rendering() {
+        let request = Request::new(json!([
+            {"role":"user", "content":"hello"},
+            {"role":"assistant", "content":"", "tool_calls":[{"id":"call_1", "type":"function", "function":{"name":"lookup", "arguments":r#"{"options":{ "unit" : "c" , "days" : 3 }}"#}}]},
+            {"role":"tool", "tool_call_id":"call_1", "content":"ok"}
+        ]));
+        let prompt = fmt().render(&request).unwrap();
+        assert!(prompt.contains(r#"{ "unit" : "c" , "days" : 3 }"#));
+    }
+    #[test]
+    fn historical_arguments_match_checkpoint_edge_cases() {
+        let cases: Value = serde_json::from_str(r###"[{"id": "duplicate_keys", "input": "{\"a\":1,\"a\":2}", "expected": {"arguments": [["a", "number", "1"], ["a", "number", "2"]], "raw": null}}, {"id": "escaped_keys_strings", "input": "{\"a\\\"b\":\"x\\ny\",\"u\":\"\\u4f60\\u597d\"}", "expected": {"arguments": [["a\"b", "string", "x\ny"], ["u", "string", "你好"]], "raw": null}}, {"id": "trailing_garbage", "input": "{\"a\":1} not json", "expected": {"arguments": [["a", "number", "1"]], "raw": null}}, {"id": "nested_arrays_numbers", "input": "{\"a\":[1e2,{\"x\":true}],\"b\":null}", "expected": {"arguments": [["a", "array", "[1e2,{\"x\":true}]"], ["b", "null", "null"]], "raw": null}}, {"id": "object_trailing_whitespace", "input": "{\"a\":1} \t\r\n", "expected": {"arguments": [["a", "number", "1"]], "raw": null}}, {"id": "malformed_whitespace", "input": "\t \r\n", "expected": {"arguments": [], "raw": "\t \r\n"}}, {"id": "malformed_object", "input": "{ \"x\":}", "expected": {"arguments": [], "raw": "{ \"x\":}"}}, {"id": "empty_string", "input": "", "expected": {"arguments": [], "raw": null}}]"###).unwrap();
+        for case in cases.as_array().unwrap() {
+            let value = case["input"].clone();
+            let actual = match normalize_arguments(Some(&value)).unwrap() {
+                NormalizedArguments::Object(args) => {
+                    json!({"arguments": args.iter().map(|a|json!([a.key,a.kind,a.text])).collect::<Vec<_>>(), "raw": null})
+                }
+                NormalizedArguments::JsonBlock(raw) => json!({"arguments": [], "raw": raw}),
+            };
+            assert_eq!(actual, case["expected"], "edge case {}", case["id"]);
+        }
     }
 }
