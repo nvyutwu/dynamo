@@ -2520,6 +2520,13 @@ impl NativeUnified for KimiK3Native {
     }
 
     fn finish_native(&mut self, output: &mut UnifiedParserOutput) -> anyhow::Result<()> {
+        // `max_tokens` can stop a turn inside its closing markup (e.g.
+        // `391<|close|>response`). The held suffix is protocol output, not text.
+        if matches!(self.mode, Mode::Idle | Mode::Response | Mode::Reasoning)
+            && let Some(start) = incomplete_trailing_boundary_start(&self.buffer)
+        {
+            self.buffer.truncate(start);
+        }
         self.drain(true, output);
         match self.mode {
             Mode::Idle | Mode::Response => output.push_text(std::mem::take(&mut self.buffer)),
@@ -2791,6 +2798,24 @@ fn count_guided_prefix_bytes(bytes: usize) {
     GUIDED_PREFIX_EXAMINED_BYTES.with(|examined| examined.set(examined.get() + bytes));
     #[cfg(not(test))]
     let _ = bytes;
+}
+
+/// Byte position of a trailing boundary that generation stopped inside. The
+/// suffix must begin with a whole `<|open|>`/`<|close|>` control token and be a
+/// strict prefix of a K3 boundary (canonical or spaced); a sub-token prefix such
+/// as `<|clo` may be literal text and is kept.
+fn incomplete_trailing_boundary_start(text: &str) -> Option<usize> {
+    let start = [OPEN, CLOSE]
+        .into_iter()
+        .filter_map(|token| text.rfind(token))
+        .max()?;
+    let suffix = &text[start..];
+    ALL_MARKERS
+        .iter()
+        .chain(&[THINK_CLOSE_HEAD, MESSAGE_OPEN])
+        .flat_map(|marker| marker.variants())
+        .any(|boundary| boundary.len() > suffix.len() && boundary.starts_with(suffix))
+        .then_some(start)
 }
 
 fn safe_len(text: &str, markers: &[Marker], flush: bool) -> usize {
@@ -4091,6 +4116,38 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn max_tokens_cut_inside_closing_markup_drops_the_markup() {
+        for (input, state, expected) in [
+            ("391<|close|>response", UnifiedParserStartingState::Response, "391"),
+            ("391<|close|>response<|sep|><|close|>message", UnifiedParserStartingState::Response, "391"),
+            ("<|open|>response<|sep|>391<|close|>", UnifiedParserStartingState::None, "391"),
+            ("<|open|>response", UnifiedParserStartingState::None, ""),
+            ("391<|close|> response", UnifiedParserStartingState::Response, "391"),
+        ] {
+            let text: String = run(input, state)
+                .0
+                .into_iter()
+                .filter_map(|event| match event {
+                    UnifiedEvent::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, expected, "{input}");
+        }
+        for input in ["answer<|clo", "literal <|open|>example value"] {
+            let text: String = run(input, UnifiedParserStartingState::Response)
+                .0
+                .into_iter()
+                .filter_map(|event| match event {
+                    UnifiedEvent::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, input);
+        }
     }
 
     #[test]
