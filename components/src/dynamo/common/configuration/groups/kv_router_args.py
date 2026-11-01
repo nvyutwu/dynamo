@@ -66,6 +66,8 @@ _KV_ROUTER_FIELDS: tuple[str, ...] = (
     "decode_active_request_weight",
     "router_temperature",
     "router_queue_threshold",
+    "router_max_pending_per_worker",
+    "router_max_queue_wait_ms",
     "router_policy_config",
     "router_prefill_policy",
     "router_decode_policy",
@@ -195,6 +197,8 @@ class KvRouterConfigBase(ConfigBase):
     router_ttl_secs: float
     router_approximate_cache_policy: str = "ttl"
     router_queue_threshold: Optional[float]
+    router_max_pending_per_worker: Optional[int] = 8
+    router_max_queue_wait_ms: Optional[int] = 30000
     router_policy_config: Optional[str] = None
     router_prefill_policy: Optional[str] = None
     router_decode_policy: Optional[str] = None
@@ -663,6 +667,32 @@ class KvRouterArgGroup(ArgGroup):
                 "Use 'default' for Dynamo's built-in worker selector."
             ),
             arg_type=str,
+        )
+        add_argument(
+            g,
+            flag_name="--router-max-pending-per-worker",
+            env_var="DYN_ROUTER_MAX_PENDING_PER_WORKER",
+            default=8,
+            help=(
+                "KV Router: Router-queue cap per live worker; this frontend holds at most "
+                "this value times the live worker count, then returns the overload error "
+                "(DYN_HTTP_OVERLOAD_STATUS_CODE). Applies only when queueing is enabled "
+                "(--router-queue-threshold) and the policy class sets no limit of its own; "
+                "0 rejects instead of queueing. Each frontend replica has its own queue."
+            ),
+            arg_type=int,
+        )
+        add_argument(
+            g,
+            flag_name="--router-max-queue-wait-ms",
+            env_var="DYN_ROUTER_MAX_QUEUE_WAIT_MS",
+            default=30000,
+            help=(
+                "KV Router: Longest a request may wait in the router queue before it "
+                "fails with the overload error. Must be >= 1. Applies only when "
+                "queueing is enabled; keep it below the upstream request timeout."
+            ),
+            arg_type=int,
         )
         add_argument(
             g,

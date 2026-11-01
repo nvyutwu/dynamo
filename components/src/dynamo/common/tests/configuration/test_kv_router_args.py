@@ -776,6 +776,34 @@ def test_all_rejection_thresholds_and_queue_override_are_forwarded(
     assert config.kv_router_kwargs()["router_queue_threshold"] == 32.0
 
 
+def test_router_queue_bounds_are_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("DYN_ROUTER_MAX_PENDING_PER_WORKER", "DYN_ROUTER_MAX_QUEUE_WAIT_MS"):
+        monkeypatch.delenv(name, raising=False)
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+
+    defaults = KvRouterConfigBase.from_cli_args(
+        parser.parse_args([])
+    ).kv_router_kwargs()
+    assert defaults["router_max_pending_per_worker"] == 8
+    assert defaults["router_max_queue_wait_ms"] == 30000
+
+    args = parser.parse_args(
+        ["--router-max-pending-per-worker", "2", "--router-max-queue-wait-ms", "120000"]
+    )
+    kwargs = KvRouterConfigBase.from_cli_args(args).kv_router_kwargs()
+    assert kwargs["router_max_pending_per_worker"] == 2
+    assert kwargs["router_max_queue_wait_ms"] == 120000
+
+    monkeypatch.setenv("DYN_ROUTER_MAX_PENDING_PER_WORKER", "3")
+    monkeypatch.setenv("DYN_ROUTER_MAX_QUEUE_WAIT_MS", "90000")
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+    kwargs = KvRouterConfigBase.from_cli_args(parser.parse_args([])).kv_router_kwargs()
+    assert kwargs["router_max_pending_per_worker"] == 3
+    assert kwargs["router_max_queue_wait_ms"] == 90000
+
+
 @pytest.mark.parametrize(
     ("flag", "expected_value"),
     [("--enforce-disagg", True), ("--no-enforce-disagg", False)],

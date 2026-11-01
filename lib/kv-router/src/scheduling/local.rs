@@ -822,6 +822,20 @@ where
         self.queue.class_queue_stats(class_index)
     }
 
+    /// Like `class_queue_stats`, but resets the windowed max wait (periodic logging).
+    pub fn take_class_queue_stats(&self, class_index: usize) -> Option<ClassQueueStats> {
+        self.queue.take_class_queue_stats(class_index)
+    }
+
+    /// Re-evaluate parked requests, e.g. after the busy-worker set changed.
+    pub async fn recheck_queue(&self) {
+        self.queue.update().await;
+    }
+
+    pub fn queueing_enabled(&self) -> bool {
+        self.queue.queueing_enabled()
+    }
+
     pub fn worker_type(&self) -> &'static str {
         self.worker_type
     }

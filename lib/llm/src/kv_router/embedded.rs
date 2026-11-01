@@ -85,6 +85,7 @@ fn record_queue_rejection(
         QueueLimitKind::Requests => handles.request_limit_rejections.inc(),
         QueueLimitKind::RawIslTokens => handles.raw_isl_limit_rejections.inc(),
         QueueLimitKind::CachedTokens => handles.cached_token_limit_rejections.inc(),
+        QueueLimitKind::MaxWaitMs => handles.max_wait_rejections.inc(),
     }
 }
 
@@ -138,6 +139,65 @@ fn spawn_queue_metrics_updater(
     });
 }
 
+const QUEUE_STATS_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Logs one line per active policy class every 10s and mirrors the cancel count to
+/// Prometheus. Silent while the queue is idle.
+fn spawn_queue_stats_logger(
+    partition: SelectionPartition,
+    handles: Vec<RouterQueueMetricHandles>,
+    class_names: Vec<String>,
+    model: String,
+    worker_type: &'static str,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let mut last: Vec<dynamo_kv_router::queue::ClassQueueStats> =
+            vec![Default::default(); class_names.len()];
+        let mut ticker = tokio::time::interval(QUEUE_STATS_LOG_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            for (class_index, name) in class_names.iter().enumerate() {
+                let Some(now) = partition.scheduler().take_class_queue_stats(class_index) else {
+                    continue;
+                };
+                let prev = std::mem::replace(&mut last[class_index], now);
+                let admitted = now.admitted_total - prev.admitted_total;
+                let expired = now.expired_total - prev.expired_total;
+                let rejected = now.rejected_total - prev.rejected_total;
+                let cancelled = now.cancelled_total - prev.cancelled_total;
+                if let Some(handle) = handles.get(class_index) {
+                    handle.cancelled.inc_by(cancelled);
+                }
+                if now.pending_count == 0 && admitted + expired + rejected + cancelled == 0 {
+                    continue;
+                }
+                let mean_wait_ms = (now.wait_us_total - prev.wait_us_total)
+                    .checked_div(admitted)
+                    .unwrap_or(0)
+                    / 1000;
+                tracing::info!(
+                    model = %model,
+                    worker_type,
+                    policy_class = %name,
+                    depth = now.pending_count,
+                    depth_isl_tokens = now.pending_isl_tokens,
+                    admitted,
+                    mean_wait_ms,
+                    max_wait_ms = now.wait_us_max / 1000,
+                    expired,
+                    rejected,
+                    cancelled,
+                    "router queue stats (last 10s)"
+                );
+            }
+        }
+    });
+}
+
 fn non_max_overlap_observer(worker_type: &'static str) -> NonMaxOverlapSelectionObserver {
     Arc::new(move |request_id, selection| {
         let overlap_blocks_lost = selection.overlap_blocks_lost();
@@ -182,6 +242,8 @@ pub(crate) struct EmbeddedSelection {
     /// the scheduler's `class_queue_stats`.
     queue_metrics: Vec<RouterQueueMetricHandles>,
     queue_metric_indices: HashMap<String, usize>,
+    queue_wait_admitted: prometheus::Histogram,
+    queue_wait_expired: prometheus::Histogram,
 }
 
 /// Bridges the partition's scheduler load snapshots to the router's
@@ -324,6 +386,26 @@ impl EmbeddedSelection {
             queue_metrics.clone(),
             cancellation_token.child_token(),
         );
+        if partition.scheduler().queueing_enabled() {
+            spawn_queue_stats_logger(
+                partition.clone(),
+                queue_metrics.clone(),
+                profile.classes().iter().map(|c| c.name.clone()).collect(),
+                key.model_name.to_string(),
+                args.metric_worker_type,
+                cancellation_token.child_token(),
+            );
+        }
+        let queue_wait_admitted = ROUTER_QUEUE_METRICS.wait_histogram(
+            &key.model_name,
+            args.metric_worker_type,
+            "admitted",
+        );
+        let queue_wait_expired = ROUTER_QUEUE_METRICS.wait_histogram(
+            &key.model_name,
+            args.metric_worker_type,
+            "max_wait",
+        );
         if worker_type == WorkerType::Prefill
             && !partition
                 .scheduler()
@@ -369,6 +451,8 @@ impl EmbeddedSelection {
                 worker_type: args.metric_worker_type,
                 queue_metrics,
                 queue_metric_indices,
+                queue_wait_admitted,
+                queue_wait_expired,
             },
             replica_ingress,
         ))
@@ -377,6 +461,10 @@ impl EmbeddedSelection {
     fn observe_queue(&self, rejection: Option<&QueueRejection>) {
         if let Some(rejection) = rejection {
             record_queue_rejection(&self.queue_metrics, &self.queue_metric_indices, rejection);
+            if rejection.limit_kind == QueueLimitKind::MaxWaitMs {
+                self.queue_wait_expired
+                    .observe(rejection.current as f64 / 1000.0);
+            }
         }
         update_queue_metrics(&self.queue_metrics, |index| {
             self.partition.scheduler().class_queue_stats(index)
@@ -406,6 +494,11 @@ impl EmbeddedSelection {
     pub(crate) async fn run_selection(&self, operation: SelectionOperation<'_>) -> SelectionRun {
         // Keep the selection state out of the frontend's nested request future.
         let run = Box::pin(self.service.core().run_selection(operation)).await;
+        if let Ok(SelectionOutcome::Selected(selected)) = &run.result
+            && let Some(waited) = selected.response.queue_wait
+        {
+            self.queue_wait_admitted.observe(waited.as_secs_f64());
+        }
         self.observe_queue(match &run.result {
             Ok(SelectionOutcome::QueueRejected { rejection }) => Some(rejection),
             _ => None,
@@ -420,6 +513,34 @@ impl EmbeddedSelection {
     /// The partition's scheduler, for bookings and load queries.
     pub(crate) fn scheduler(&self) -> &SelectionScheduler {
         self.partition.scheduler()
+    }
+
+    /// Recheck parked requests whenever `changes` fires (busy-worker set updates),
+    /// so the queue drains on worker recovery, not only on arrivals or local completions.
+    pub(crate) fn recheck_queue_on(
+        &self,
+        mut changes: tokio::sync::watch::Receiver<u64>,
+        cancel: CancellationToken,
+    ) {
+        if !self.scheduler().queueing_enabled() {
+            return;
+        }
+        let partition = self.partition.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if partition.scheduler().pending_count() > 0 {
+                    partition.scheduler().recheck_queue().await;
+                }
+            }
+        });
     }
 }
 
@@ -525,6 +646,7 @@ mod tests {
                 pending_count: 2,
                 pending_isl_tokens: 128,
                 pending_cached_tokens: 64,
+                ..Default::default()
             },
             dynamo_kv_router::queue::ClassQueueStats {
                 received_total: 20,
@@ -532,6 +654,7 @@ mod tests {
                 pending_count: 3,
                 pending_isl_tokens: 384,
                 pending_cached_tokens: 192,
+                ..Default::default()
             },
         ];
 

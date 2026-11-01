@@ -22,7 +22,9 @@ use super::overlap_refresh::{
     NoopOverlapScoresRefresh, OverlapScoresRefresh, read_overlap_refresh_after, refresh_overlap,
 };
 use super::policy_config::{PolicyClassConfig, PolicyProfile};
-use super::policy_queue::{PolicyQueue, QueueMetadata, QueueSnapshot};
+use super::policy_queue::{
+    PolicyQueue, QueueLimitKind, QueueMetadata, QueueRejection, QueueSnapshot,
+};
 use super::prefill_load::{PrefillLoadEstimator, effective_prefill_tokens};
 use super::queue_admission::WorkerPlacement;
 use super::request_classifier::{ClassificationOverrides, ClassifyRequest};
@@ -51,15 +53,25 @@ mod capacity;
 
 const ADMISSION_CHANNEL_CAPACITY: usize = 65_536;
 
+/// Cancellation and busy-worker recheck cadence while requests are parked.
+const QUEUE_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
 struct ClassQueueCounters {
     pending_count: AtomicUsize,
     pending_isl_tokens: AtomicUsize,
     pending_cached_tokens: AtomicUsize,
     received_total: AtomicU64,
     rejected_due_time_passed_total: AtomicU64,
+    admitted_total: AtomicU64,
+    wait_us_total: AtomicU64,
+    wait_us_max: AtomicU64,
+    expired_total: AtomicU64,
+    rejected_total: AtomicU64,
+    cancelled_total: AtomicU64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClassQueueStats {
     pub pending_count: usize,
     pub pending_isl_tokens: usize,
@@ -68,6 +80,39 @@ pub struct ClassQueueStats {
     pub received_total: u64,
     /// Attempts rejected because their due time passed, counted once at rejection.
     pub rejected_due_time_passed_total: u64,
+    /// Requests dispatched after waiting in the queue (monotonic).
+    pub admitted_total: u64,
+    /// Total queue wait of dispatched requests, microseconds (monotonic).
+    pub wait_us_total: u64,
+    /// Longest dispatched or expired wait since the previous `take_class_queue_stats`.
+    pub wait_us_max: u64,
+    /// Requests failed after `max_queue_wait` (monotonic).
+    pub expired_total: u64,
+    /// Requests rejected by a queue limit (monotonic).
+    pub rejected_total: u64,
+    /// Queued requests removed because the caller went away (monotonic).
+    pub cancelled_total: u64,
+}
+
+/// Per-rank load the queue judges busyness on; one snapshot per decision.
+struct QueueLoad {
+    active_tokens: HashMap<WorkerWithDpRank, usize>,
+    active_requests: HashMap<WorkerWithDpRank, usize>,
+    unroutable: Option<HashSet<WorkerId>>,
+}
+
+impl QueueLoad {
+    fn snapshot<P: SequencePublisher + 'static>(
+        slots: &ActiveSequencesMultiWorker<P>,
+        overloaded: Option<&OverloadedWorkerProvider>,
+        decay_now: Instant,
+    ) -> Self {
+        Self {
+            active_tokens: slots.active_tokens(decay_now),
+            active_requests: slots.active_request_counts(),
+            unroutable: overloaded.and_then(|provider| provider()),
+        }
+    }
 }
 
 struct QueuedRequest {
@@ -76,6 +121,10 @@ struct QueuedRequest {
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     enqueue_at: Instant,
     due_at: Option<Instant>,
+    /// Set when `due_at` is the class `max_queue_wait` bound rather than a classifier deadline.
+    max_wait: Option<Duration>,
+    /// Actor turn of the enqueue; admission in a later turn means the request parked.
+    enqueue_turn: u64,
     block_hashes: Option<Vec<LocalBlockHash>>,
 }
 
@@ -518,6 +567,9 @@ struct SchedulerQueueActor<
     non_max_overlap_selection_observer: Arc<OnceLock<NonMaxOverlapSelectionObserver>>,
     /// Per-candidate cost capture for admitted selections, installed once by the host.
     selection_trace: Arc<OnceLock<SelectionTraceSpec>>,
+    maintenance_interval: Option<Duration>,
+    next_maintenance: Instant,
+    turn: u64,
 }
 
 /// Queue that gates scheduling requests behind a capacity check.
@@ -613,9 +665,19 @@ impl<
                 quantum = class.quantum,
                 prefill_busy_threshold = ?class.prefill_busy_threshold,
                 prefill_busy_threshold_frac = ?class.prefill_busy_threshold_frac,
+                request_queue_limit_per_worker = ?class.request_queue_limit_per_worker,
+                max_queue_wait_ms = ?class.max_queue_wait.map(|wait| wait.as_millis()),
                 "Router policy class configured"
             );
         }
+        // Bounded classes poll while requests are parked: dropped callers, recovered workers.
+        let maintenance_interval = profile
+            .classes()
+            .iter()
+            .filter(|class| class.queueing_enabled())
+            .filter_map(|class| class.max_queue_wait)
+            .min()
+            .map(|wait| wait.clamp(Duration::from_millis(1), QUEUE_MAINTENANCE_INTERVAL));
         let overlap_refresh_after = if overlap_scores_refresh.is_some() {
             let configured = read_overlap_refresh_after();
             match configured {
@@ -637,13 +699,7 @@ impl<
             profile
                 .classes()
                 .iter()
-                .map(|_| ClassQueueCounters {
-                    pending_count: AtomicUsize::new(0),
-                    pending_isl_tokens: AtomicUsize::new(0),
-                    pending_cached_tokens: AtomicUsize::new(0),
-                    received_total: AtomicU64::new(0),
-                    rejected_due_time_passed_total: AtomicU64::new(0),
-                })
+                .map(|_| ClassQueueCounters::default())
                 .collect(),
         );
         let (admission_tx, admission_rx) = mpsc::channel(admission_channel_capacity);
@@ -694,6 +750,9 @@ impl<
             available_worker_provider: available_worker_provider.clone(),
             non_max_overlap_selection_observer: Arc::clone(&non_max_overlap_selection_observer),
             selection_trace: Arc::clone(&selection_trace),
+            maintenance_interval,
+            next_maintenance: start_time,
+            turn: 0,
         };
         tokio::spawn(actor.run(admission_rx));
         Self {
@@ -1100,16 +1159,39 @@ impl<
     }
 
     pub fn class_queue_stats(&self, class_index: usize) -> Option<ClassQueueStats> {
+        self.read_class_queue_stats(class_index, false)
+    }
+
+    /// Like `class_queue_stats`, but resets the windowed `wait_us_max`.
+    pub fn take_class_queue_stats(&self, class_index: usize) -> Option<ClassQueueStats> {
+        self.read_class_queue_stats(class_index, true)
+    }
+
+    fn read_class_queue_stats(&self, class_index: usize, reset: bool) -> Option<ClassQueueStats> {
         let counters = self.class_counters.get(class_index)?;
+        let load = |value: &AtomicU64| value.load(AtomicOrdering::Relaxed);
         Some(ClassQueueStats {
             pending_count: counters.pending_count.load(AtomicOrdering::Relaxed),
             pending_isl_tokens: counters.pending_isl_tokens.load(AtomicOrdering::Relaxed),
             pending_cached_tokens: counters.pending_cached_tokens.load(AtomicOrdering::Relaxed),
-            received_total: counters.received_total.load(AtomicOrdering::Relaxed),
-            rejected_due_time_passed_total: counters
-                .rejected_due_time_passed_total
-                .load(AtomicOrdering::Relaxed),
+            received_total: load(&counters.received_total),
+            rejected_due_time_passed_total: load(&counters.rejected_due_time_passed_total),
+            admitted_total: load(&counters.admitted_total),
+            wait_us_total: load(&counters.wait_us_total),
+            wait_us_max: if reset {
+                counters.wait_us_max.swap(0, AtomicOrdering::Relaxed)
+            } else {
+                load(&counters.wait_us_max)
+            },
+            expired_total: load(&counters.expired_total),
+            rejected_total: load(&counters.rejected_total),
+            cancelled_total: load(&counters.cancelled_total),
         })
+    }
+
+    /// True when any policy class queues (a busy threshold is set).
+    pub fn queueing_enabled(&self) -> bool {
+        self.capacity_updates.is_some()
     }
 
     fn prepare_block_hashes_for_refresh(
@@ -1134,8 +1216,20 @@ impl<
         let mut commands_since_cleanup = 0usize;
         let capacity_updates = self.capacity_updates.clone();
         loop {
+            self.turn = self.turn.wrapping_add(1);
             let due_at = self.pending.next_due_at();
-            let command = if capacity_updates.is_none() && due_at.is_none() {
+            let maintenance_at = match self.maintenance_interval {
+                Some(interval) if self.pending_count.load(AtomicOrdering::Relaxed) == 0 => {
+                    // First tick lands one interval after the queue becomes non-empty.
+                    self.next_maintenance = Instant::now() + interval;
+                    None
+                }
+                Some(_) => Some(self.next_maintenance),
+                None => None,
+            };
+            let wait_only_for_commands =
+                capacity_updates.is_none() && due_at.is_none() && maintenance_at.is_none();
+            let command = if wait_only_for_commands {
                 rx.recv().await
             } else {
                 tokio::select! {
@@ -1158,6 +1252,14 @@ impl<
                         }
                     }, if due_at.is_some() => {
                         self.handle_update().await;
+                        continue;
+                    }
+                    _ = async {
+                        if let Some(at) = maintenance_at {
+                            tokio::time::sleep_until(at).await;
+                        }
+                    }, if maintenance_at.is_some() => {
+                        self.maintain_pending().await;
                         continue;
                     }
                 }
@@ -1258,7 +1360,7 @@ impl<
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
         block_hashes: Option<Vec<LocalBlockHash>>,
-        queue_metadata: QueueMetadata,
+        mut queue_metadata: QueueMetadata,
     ) -> bool {
         let class_index = queue_metadata.class_index;
         self.class_counters[class_index]
@@ -1278,7 +1380,7 @@ impl<
         // `queue_rejection` would reject with `limit: 0`. Admit directly instead
         // so selection reports the real condition, `NoEndpoints`.
         if self.workers_with_configs.borrow().is_empty() {
-            return self.admit_one(request, attempt_tx, lifecycle_transfer, decay_now);
+            return self.admit_one(request, attempt_tx, lifecycle_transfer, decay_now, None);
         }
         // A class with any zero per-worker limit never queues: keep the direct
         // admission semantics by admitting while a worker has prefill capacity,
@@ -1291,10 +1393,14 @@ impl<
                 .and_then(|provider| provider(&request));
             let should_queue = class.queueing_enabled()
                 && (self.pending.has_backlog(class_index) || {
-                    let active_tokens = self.slots.active_tokens(decay_now);
+                    let load = QueueLoad::snapshot(
+                        &self.slots,
+                        self.overloaded_worker_provider.as_ref(),
+                        decay_now,
+                    );
                     let configs = self.workers_with_configs.borrow();
-                    Self::all_workers_prefill_busy_with(
-                        &active_tokens,
+                    Self::all_workers_busy_with(
+                        &load,
                         &configs,
                         class,
                         request
@@ -1303,10 +1409,22 @@ impl<
                     )
                 });
             if !should_queue {
-                return self.admit_one(request, attempt_tx, lifecycle_transfer, decay_now);
+                return self.admit_one(request, attempt_tx, lifecycle_transfer, decay_now, None);
             }
         }
         tracing::trace!(policy_class = class.name, "ordering request");
+        // The class max wait bounds the entry unless a classifier deadline is earlier.
+        let max_wait = class
+            .max_queue_wait
+            .filter(|_| class.queueing_enabled())
+            .filter(|wait| {
+                queue_metadata
+                    .due_at
+                    .is_none_or(|due_at| decay_now + *wait < due_at)
+            });
+        if let Some(wait) = max_wait {
+            queue_metadata.due_at = Some(decay_now + wait);
+        }
         let priority_jump = request.priority_jump;
         let strict_priority = request.strict_priority;
         let placement = request
@@ -1318,17 +1436,38 @@ impl<
             lifecycle_transfer: lifecycle_transfer.clone(),
             enqueue_at: decay_now,
             due_at: queue_metadata.due_at,
+            max_wait,
+            enqueue_turn: self.turn,
             block_hashes,
         };
         let worker_count = self.workers_with_configs.borrow().len();
-        if let Err((rejection, queued)) = self.pending.enqueue_with_due_at(
+        let mut enqueue = self.pending.enqueue_with_due_at(
             queue_metadata,
             worker_count,
             priority_jump,
             strict_priority,
             placement,
             queued,
-        ) {
+        );
+        // Callers that already left must not hold queue capacity; sweep once and retry.
+        if enqueue.is_err() && self.sweep_cancelled() > 0 {
+            let Err((_, queued)) = enqueue else {
+                unreachable!()
+            };
+            enqueue = self.pending.enqueue_with_due_at(
+                queue_metadata,
+                worker_count,
+                priority_jump,
+                strict_priority,
+                placement,
+                queued,
+            );
+        }
+        if let Err((rejection, queued)) = enqueue {
+            self.class_counters[class_index]
+                .rejected_total
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            tracing::debug!(%rejection, "router queue rejected request");
             let mut request = queued.request;
             request.respond(Err(KvSchedulerError::QueueRejected(rejection)));
             return false;
@@ -1354,8 +1493,89 @@ impl<
         for entry in self.pending.take_expired(now) {
             let class_index = entry.class_index();
             self.subtract_pending_counters(class_index, entry.snapshot());
-            let mut request = entry.into_payload().request;
+            self.reject_expired_payload(class_index, entry.into_payload(), now);
+        }
+    }
+
+    /// Max-wait expiry takes the overload path (QueueRejected); classifier deadlines stay
+    /// `DeadlineExceeded`.
+    fn reject_expired_payload(&self, class_index: usize, queued: QueuedRequest, now: Instant) {
+        let mut request = queued.request;
+        let Some(limit) = queued.max_wait else {
             self.reject_due_time_passed(class_index, &mut request);
+            return;
+        };
+        let waited = now.saturating_duration_since(queued.enqueue_at);
+        self.observe_wait(class_index, waited, false);
+        self.class_counters[class_index]
+            .expired_total
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        let policy_class = self.profile.class(class_index).name.clone();
+        tracing::debug!(
+            %policy_class,
+            limit_ms = limit.as_millis() as u64,
+            waited_ms = waited.as_millis() as u64,
+            "router queue expired request past max wait"
+        );
+        request.respond(Err(KvSchedulerError::QueueRejected(QueueRejection {
+            policy_class,
+            limit_kind: QueueLimitKind::MaxWaitMs,
+            current: waited.as_millis() as usize,
+            limit: limit.as_millis() as usize,
+        })));
+    }
+
+    /// Drop abandoned entries, then drain to any worker that freed or recovered.
+    /// Runs on a timer so draining does not depend on new arrivals or local completions.
+    async fn maintain_pending(&mut self) {
+        if let Some(interval) = self.maintenance_interval {
+            self.next_maintenance = Instant::now() + interval;
+        }
+        self.sweep_cancelled();
+        self.handle_update().await;
+    }
+
+    /// Removes entries whose caller already dropped the response channel.
+    fn sweep_cancelled(&mut self) -> usize {
+        let mut cancelled = 0;
+        for class_index in 0..self.profile.classes().len() {
+            let (removed, _) = self
+                .pending
+                .take_if_in_class(class_index, |queued| queued.request.response_is_closed());
+            cancelled += removed.len();
+            self.count_cancelled(class_index, removed.len());
+            for entry in removed {
+                self.subtract_pending_counters(class_index, entry.snapshot());
+                // A later lease drop must not remove a retry queued under the same id.
+                if let Some(transfer) = entry.into_payload().lifecycle_transfer {
+                    transfer.disarm();
+                }
+            }
+        }
+        cancelled
+    }
+
+    fn count_cancelled(&self, class_index: usize, count: usize) {
+        if count > 0 {
+            self.class_counters[class_index]
+                .cancelled_total
+                .fetch_add(count as u64, AtomicOrdering::Relaxed);
+        }
+    }
+
+    fn observe_wait(&self, class_index: usize, waited: Duration, admitted: bool) {
+        let counters = &self.class_counters[class_index];
+        let waited_us = waited.as_micros().min(u64::MAX as u128) as u64;
+        counters
+            .wait_us_max
+            .fetch_max(waited_us, AtomicOrdering::Relaxed);
+        if admitted {
+            counters
+                .admitted_total
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            counters
+                .wait_us_total
+                .fetch_add(waited_us, AtomicOrdering::Relaxed);
         }
     }
 
@@ -1450,6 +1670,7 @@ impl<
                             .is_some_and(|request_id| unmanaged_request_ids.contains(request_id))
                     });
                 removed_ready_head |= class_head_removed;
+                self.count_cancelled(class_index, removed.len());
                 for entry in removed {
                     self.subtract_pending_counters(class_index, entry.snapshot());
                 }
@@ -1460,20 +1681,25 @@ impl<
 
     fn has_dispatchable_ready_head(&self) -> bool {
         let decay_now = Instant::now();
-        let mut active_tokens = None;
+        let mut load = None;
         self.pending.any_ready_head(|_, class, queued| {
             if !class.queueing_enabled() {
                 return true;
             }
-            let active_tokens =
-                active_tokens.get_or_insert_with(|| self.slots.active_tokens(decay_now));
+            let load = load.get_or_insert_with(|| {
+                QueueLoad::snapshot(
+                    &self.slots,
+                    self.overloaded_worker_provider.as_ref(),
+                    decay_now,
+                )
+            });
             let available = self
                 .available_worker_provider
                 .as_ref()
                 .and_then(|provider| provider(&queued.request));
             let configs = self.workers_with_configs.borrow();
-            !Self::all_workers_prefill_busy_with(
-                active_tokens,
+            !Self::all_workers_busy_with(
+                load,
                 &configs,
                 class,
                 queued
@@ -1557,24 +1783,25 @@ impl<
             let decay_now = Instant::now();
             // Share a capacity snapshot within this pass only. The next admission
             // must observe the capacity reserved by the previous one.
-            let mut active_tokens = None;
+            let mut load = None;
             let popped = {
                 let slots = &self.slots;
+                let overloaded = self.overloaded_worker_provider.as_ref();
                 let provider = self.available_worker_provider.as_ref();
                 let workers = &self.workers_with_configs;
                 self.pending.pop_next(|_, class, queued| {
                     if !class.queueing_enabled() {
                         return true;
                     }
-                    let active_tokens =
-                        active_tokens.get_or_insert_with(|| slots.active_tokens(decay_now));
+                    let load = load
+                        .get_or_insert_with(|| QueueLoad::snapshot(slots, overloaded, decay_now));
                     let available = provider.and_then(|provider| provider(&queued.request));
                     let configs = workers.borrow();
                     // TODO: This preserves head-of-line blocking within each policy
                     // class. A blocked constrained head can stall later entries in
                     // that class until a bounded non-HOL policy is introduced.
-                    !Self::all_workers_prefill_busy_with(
-                        active_tokens,
+                    !Self::all_workers_busy_with(
+                        load,
                         &configs,
                         class,
                         queued
@@ -1624,12 +1851,12 @@ impl<
             // a stalled refresh delays their rejection by at most one refresh,
             // and an expired entry is never popped into a refresh of its own.
             self.reject_expired(Instant::now());
-            if queued.due_at.is_some_and(|due_at| due_at <= Instant::now()) {
+            let now = Instant::now();
+            if queued.due_at.is_some_and(|due_at| due_at <= now) {
                 // The pop already charged this entry's scheduling cost against
                 // the class deficit; the credit is intentionally not refunded,
                 // matching every other post-pop terminal outcome.
-                let mut request = popped.into_payload().request;
-                self.reject_due_time_passed(class_index, &mut request);
+                self.reject_expired_payload(class_index, popped.into_payload(), now);
                 continue;
             }
             let wait_ms = queued.enqueue_at.elapsed().as_millis() as u64;
@@ -1654,11 +1881,18 @@ impl<
                 policy_class = class.name,
                 "scheduling request from pending queue"
             );
+            // Admission within the enqueue's own actor turn is "on arrival", not a wait.
+            let queue_wait = (queued.enqueue_turn != self.turn).then(|| {
+                let waited = admit_now.saturating_duration_since(queued.enqueue_at);
+                self.observe_wait(class_index, waited, true);
+                waited
+            });
             self.admit_one(
                 queued.request,
                 queued.attempt_tx,
                 queued.lifecycle_transfer,
                 admit_now,
+                queue_wait,
             );
         }
     }
@@ -1789,6 +2023,7 @@ impl<
                     potential_decode_blocks: selected.selection.potential_decode_blocks,
                     selection_trace: selected.selection_trace,
                     decision_trace: selected.selection.decision_trace,
+                    queue_wait: None,
                 },
             })
         })
@@ -1802,9 +2037,10 @@ impl<
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
         decay_now: Instant,
+        queue_wait: Option<Duration>,
     ) -> bool {
         self.with_projected_loads(request, decay_now, |actor, request| {
-            actor.admit_one_projected(request, attempt_tx, lifecycle_transfer)
+            actor.admit_one_projected(request, attempt_tx, lifecycle_transfer, queue_wait)
         })
     }
 
@@ -1813,6 +2049,7 @@ impl<
         request: &mut SchedulingRequest,
         attempt_tx: Option<oneshot::Sender<AttemptId>>,
         lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
+        queue_wait: Option<Duration>,
     ) -> bool {
         let selected = match self.select_worker_for_request(request, true) {
             Ok(s) => s,
@@ -1835,6 +2072,7 @@ impl<
             potential_decode_blocks: selected.selection.potential_decode_blocks,
             selection_trace: selected.selection_trace,
             decision_trace: selected.selection.decision_trace,
+            queue_wait,
         };
         let non_max_overlap_selection = selected.non_max_overlap_selection;
 
@@ -1987,32 +2225,46 @@ impl<
         })
     }
 
-    fn all_workers_prefill_busy_with(
-        active_tokens: &HashMap<crate::protocols::WorkerWithDpRank, usize>,
+    /// True when every eligible rank is prefill-busy, at `max_num_seqs`, or unroutable
+    /// (overloaded). False when no worker is eligible, so scheduling still reports
+    /// `NoEndpoints`.
+    fn all_workers_busy_with(
+        load: &QueueLoad,
         configs: &HashMap<WorkerId, C>,
         class: &PolicyClassConfig,
         eligibility: RoutingEligibility<'_>,
     ) -> bool {
+        let is_busy = |worker: WorkerWithDpRank, config: &C| {
+            if load
+                .unroutable
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&worker.worker_id))
+            {
+                return true;
+            }
+            if config.max_num_seqs().is_some_and(|limit| {
+                load.active_requests.get(&worker).copied().unwrap_or(0) as u64 >= limit
+            }) {
+                return true;
+            }
+            let max_batched = config
+                .max_num_batched_tokens()
+                .unwrap_or(DEFAULT_MAX_BATCHED_TOKENS);
+            let tokens = load.active_tokens.get(&worker).copied().unwrap_or(0);
+            class.worker_is_busy(tokens, max_batched)
+        };
+
         if let Some(worker) = eligibility.pinned_worker() {
             let Ok(config) = eligibility.validate_worker_rank(configs, worker) else {
                 return false;
             };
-
-            let max_batched = config
-                .max_num_batched_tokens()
-                .unwrap_or(DEFAULT_MAX_BATCHED_TOKENS);
-            let tokens = active_tokens.get(&worker).copied().unwrap_or(0);
-            return class.worker_is_busy(tokens, max_batched);
+            return is_busy(worker, config);
         }
 
         let mut checked_any = false;
         let has_available = eligibility.any_eligible_worker_rank(configs, |worker, config| {
             checked_any = true;
-            let max_batched = config
-                .max_num_batched_tokens()
-                .unwrap_or(DEFAULT_MAX_BATCHED_TOKENS);
-            let tokens = active_tokens.get(&worker).copied().unwrap_or(0);
-            !class.worker_is_busy(tokens, max_batched)
+            !is_busy(worker, config)
         });
 
         checked_any && !has_available
@@ -3497,6 +3749,9 @@ policy_classes:
                 &queue.non_max_overlap_selection_observer,
             ),
             selection_trace: Arc::clone(&queue.selection_trace),
+            maintenance_interval: None,
+            next_maintenance: Instant::now(),
+            turn: 0,
         }
     }
 
@@ -3632,7 +3887,10 @@ policy_classes:
                 assert_eq!(request.worker_loads, expected);
                 assert!(!request.worker_loads.contains_key(&stale));
                 let storage = request.worker_loads.get(&worker).unwrap() as *const _;
-                assert_eq!(actor.admit_one_projected(request, None, None), succeeds);
+                assert_eq!(
+                    actor.admit_one_projected(request, None, None, None),
+                    succeeds
+                );
                 assert_eq!(rx.try_recv().unwrap().is_ok(), succeeds);
                 assert_eq!(request.worker_loads, expected);
                 storage
@@ -4422,6 +4680,7 @@ policy_classes:
                 pending_count: 1,
                 pending_isl_tokens: 64,
                 pending_cached_tokens: 64,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -4432,6 +4691,7 @@ policy_classes:
                 pending_count: 1,
                 pending_isl_tokens: 64,
                 pending_cached_tokens: 0,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -4442,6 +4702,7 @@ policy_classes:
                 pending_count: 1,
                 pending_isl_tokens: 64,
                 pending_cached_tokens: 64,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -4452,6 +4713,7 @@ policy_classes:
                 pending_count: 1,
                 pending_isl_tokens: 64,
                 pending_cached_tokens: 0,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -4462,6 +4724,7 @@ policy_classes:
                 pending_count: 1,
                 pending_isl_tokens: 64,
                 pending_cached_tokens: 0,
+                ..Default::default()
             })
         );
     }
@@ -4512,6 +4775,8 @@ policy_classes:
                 pending_count: 1,
                 pending_isl_tokens: 64,
                 pending_cached_tokens: 0,
+                rejected_total: 1,
+                ..Default::default()
             })
         );
     }
@@ -5355,5 +5620,293 @@ policy_classes:
         queue.update().await;
         following_rx.await.unwrap().unwrap();
         enqueue.await.unwrap();
+    }
+
+    // --- Bounded router queue: cap, max wait, FIFO drain, cancellation, overload. ---
+
+    struct BoundedQueue {
+        queue:
+            Arc<SchedulerQueue<NoopSequencePublisher, SimpleWorkerConfig, DefaultWorkerSelector>>,
+        slots: Arc<ActiveSequencesMultiWorker<NoopSequencePublisher>>,
+        overloaded: Arc<StdMutex<HashSet<WorkerId>>>,
+    }
+
+    fn make_bounded_queue(
+        num_workers: usize,
+        max_num_seqs: Option<u64>,
+        threshold_frac: Option<f64>,
+        max_pending_per_worker: Option<usize>,
+        max_queue_wait: Option<Duration>,
+    ) -> BoundedQueue {
+        let dp_range: HashMap<u64, (u32, u32)> =
+            (0..num_workers as u64).map(|id| (id, (0, 1))).collect();
+        let slots = Arc::new(ActiveSequencesMultiWorker::new(
+            NoopSequencePublisher,
+            16,
+            dp_range,
+            false,
+            0,
+            "test",
+        ));
+        let configs = (0..num_workers as u64)
+            .map(|id| {
+                (
+                    id,
+                    SimpleWorkerConfig {
+                        max_num_seqs,
+                        max_num_batched_tokens: Some(256),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let (_cfg_tx, cfg_rx) = watch::channel(configs);
+        let overloaded = Arc::new(StdMutex::new(HashSet::new()));
+        let provider: OverloadedWorkerProvider = {
+            let overloaded = Arc::clone(&overloaded);
+            Arc::new(move || {
+                let ids = overloaded.lock().unwrap().clone();
+                (!ids.is_empty()).then_some(ids)
+            })
+        };
+        let profile = PolicyProfile::synthetic(threshold_frac, RouterQueuePolicy::Fcfs)
+            .with_default_queue_bounds(max_pending_per_worker, max_queue_wait);
+        let queue = Arc::new(SchedulerQueue::new(
+            Arc::clone(&slots),
+            cfg_rx,
+            profile,
+            16,
+            DefaultWorkerSelector::new(None, "test"),
+            None,
+            None,
+            Some(provider),
+            None,
+        ));
+        BoundedQueue {
+            queue,
+            slots,
+            overloaded,
+        }
+    }
+
+    impl BoundedQueue {
+        fn set_overloaded(&self, ids: &[WorkerId]) {
+            *self.overloaded.lock().unwrap() = ids.iter().copied().collect();
+        }
+
+        fn stats(&self) -> ClassQueueStats {
+            self.queue.class_queue_stats(0).unwrap()
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    type ResponseRx = tokio::sync::oneshot::Receiver<Result<SchedulingResponse, KvSchedulerError>>;
+
+    fn assert_waiting(rx: &mut ResponseRx) {
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    // "Busy" here is the KvWorkerMonitor threshold signal; the queue threshold is set
+    // high so only the monitor's overloaded set decides.
+    #[tokio::test(start_paused = true)]
+    async fn bounded_queue_parks_all_busy_and_drains_on_worker_recovery() {
+        let q = make_bounded_queue(2, None, Some(1e9), Some(4), Some(Duration::from_secs(60)));
+        q.set_overloaded(&[0, 1]);
+
+        let (a, mut a_rx) = make_request("a", 64);
+        q.queue.enqueue(a).await;
+        let (b, mut b_rx) = make_request("b", 64);
+        q.queue.enqueue(b).await;
+        assert_eq!(q.queue.pending_count(), 2);
+        assert_waiting(&mut a_rx);
+        assert_waiting(&mut b_rx);
+
+        // Still busy: a load update must not dispatch.
+        q.queue.update().await;
+        assert_waiting(&mut a_rx);
+
+        // Worker 1 recovers; the routing-change wake (update) drains without new arrivals.
+        q.set_overloaded(&[0]);
+        q.queue.update().await;
+        let a = a_rx.try_recv().unwrap().expect("a admitted after recovery");
+        assert_eq!(a.best_worker.worker_id, 1);
+        assert!(a.queue_wait.is_some());
+        let b = b_rx.try_recv().unwrap().expect("b admitted after recovery");
+        assert_eq!(b.best_worker.worker_id, 1);
+        assert_eq!(q.queue.pending_count(), 0);
+        assert_eq!(q.stats().admitted_total, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_queue_maintenance_tick_drains_without_any_event() {
+        let q = make_bounded_queue(1, None, Some(1e9), Some(4), Some(Duration::from_secs(60)));
+        q.set_overloaded(&[0]);
+        let (a, mut a_rx) = make_request("a", 64);
+        q.queue.enqueue(a).await;
+        assert_waiting(&mut a_rx);
+
+        q.set_overloaded(&[]);
+        tokio::time::advance(QUEUE_MAINTENANCE_INTERVAL + Duration::from_millis(1)).await;
+        settle().await;
+        a_rx.try_recv().unwrap().expect("timer recheck admits a");
+        assert_eq!(q.queue.pending_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_queue_rejects_past_per_worker_cap() {
+        // cap 1 x 2 live workers = 2 queued requests.
+        let q = make_bounded_queue(2, None, Some(1e9), Some(1), Some(Duration::from_secs(60)));
+        q.set_overloaded(&[0, 1]);
+        let (a, mut a_rx) = make_request("a", 64);
+        q.queue.enqueue(a).await;
+        let (b, mut b_rx) = make_request("b", 64);
+        q.queue.enqueue(b).await;
+        let (c, c_rx) = make_request("c", 64);
+        q.queue.enqueue(c).await;
+
+        match c_rx.await.unwrap() {
+            Err(KvSchedulerError::QueueRejected(rejection)) => {
+                assert_eq!(rejection.limit_kind, QueueLimitKind::Requests);
+                assert_eq!((rejection.current, rejection.limit), (2, 2));
+            }
+            other => panic!("expected cap rejection, got {other:?}"),
+        }
+        assert_waiting(&mut a_rx);
+        assert_waiting(&mut b_rx);
+        assert_eq!(q.queue.pending_count(), 2);
+        assert_eq!(q.stats().rejected_total, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_queue_fails_request_after_max_wait() {
+        let q = make_bounded_queue(
+            1,
+            None,
+            Some(1e9),
+            Some(4),
+            Some(Duration::from_millis(500)),
+        );
+        q.set_overloaded(&[0]);
+        let (a, mut a_rx) = make_request("a", 64);
+        q.queue.enqueue(a).await;
+
+        tokio::time::advance(Duration::from_millis(300)).await;
+        settle().await;
+        assert_waiting(&mut a_rx);
+
+        tokio::time::advance(Duration::from_millis(300)).await;
+        settle().await;
+        match a_rx.try_recv().unwrap() {
+            Err(KvSchedulerError::QueueRejected(rejection)) => {
+                assert_eq!(rejection.limit_kind, QueueLimitKind::MaxWaitMs);
+                assert_eq!(rejection.limit, 500);
+                assert!(rejection.current >= 500 && rejection.current < 700);
+            }
+            other => panic!("expected max-wait rejection, got {other:?}"),
+        }
+        assert_eq!(q.queue.pending_count(), 0);
+        assert_eq!(q.queue.pending_isl_tokens(), 0);
+        let stats = q.stats();
+        assert_eq!((stats.expired_total, stats.pending_count), (1, 0));
+        assert!(stats.wait_us_max >= 500_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_queue_drains_fifo_one_slot_at_a_time() {
+        // max_num_seqs = 1: a booked request saturates the worker for the queue.
+        let q = make_bounded_queue(
+            1,
+            Some(1),
+            Some(1e9),
+            Some(8),
+            Some(Duration::from_secs(60)),
+        );
+        let mut rxs = Vec::new();
+        for id in ["a", "b", "c", "d"] {
+            let (request, rx) = make_request(id, 64);
+            q.queue.enqueue(request).await;
+            rxs.push(rx);
+        }
+        rxs[0].try_recv().unwrap().expect("a admitted on arrival");
+        assert_eq!(q.queue.pending_count(), 3);
+
+        for (finished, next) in [("a", 1), ("b", 2), ("c", 3)] {
+            q.slots.free(&finished.to_string(), Instant::now()).unwrap();
+            q.queue.update().await;
+            rxs[next].try_recv().unwrap().expect("next in FIFO order");
+            for later in rxs.iter_mut().skip(next + 1) {
+                assert_waiting(later);
+            }
+        }
+        assert_eq!(q.queue.pending_count(), 0);
+        assert_eq!(q.stats().admitted_total, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_queue_removes_cancelled_requests() {
+        // One slot of capacity; an abandoned entry must not hold it.
+        let q = make_bounded_queue(1, None, Some(1e9), Some(1), Some(Duration::from_secs(60)));
+        q.set_overloaded(&[0]);
+        let (a, a_rx) = make_request("a", 64);
+        q.queue.enqueue(a).await;
+        drop(a_rx);
+
+        let (b, mut b_rx) = make_request("b", 64);
+        q.queue.enqueue(b).await;
+        assert_waiting(&mut b_rx);
+        assert_eq!(q.queue.pending_count(), 1);
+        assert_eq!(q.stats().cancelled_total, 1);
+
+        drop(b_rx);
+        tokio::time::advance(QUEUE_MAINTENANCE_INTERVAL + Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(q.queue.pending_count(), 0);
+        assert_eq!(q.queue.pending_isl_tokens(), 0);
+        assert_eq!(q.stats().cancelled_total, 2);
+
+        // Nothing was booked for the abandoned requests.
+        q.set_overloaded(&[]);
+        let (c, c_rx) = make_request("c", 64);
+        q.queue.enqueue(c).await;
+        c_rx.await.unwrap().expect("c admitted");
+        assert_eq!(q.slots.active_request_counts().values().sum::<usize>(), 1);
+    }
+
+    #[tokio::test]
+    async fn queue_flags_unset_keep_instant_overload_rejection() {
+        // Default config (no --router-queue-threshold): today's instant overload error.
+        let profile = crate::config::KvRouterConfig::default()
+            .policy_profile(None)
+            .unwrap();
+        let q = make_bounded_queue(2, Some(1), None, None, None);
+        assert_eq!(
+            &profile,
+            &PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs)
+        );
+        q.set_overloaded(&[0, 1]);
+        let (a, a_rx) = make_request("a", 64);
+        q.queue.enqueue(a).await;
+        assert!(matches!(
+            a_rx.await.unwrap(),
+            Err(KvSchedulerError::AllEligibleWorkersOverloaded)
+        ));
+        assert_eq!(q.queue.pending_count(), 0);
+
+        // Saturation by max_num_seqs alone never parks or rejects when queueing is off.
+        q.set_overloaded(&[]);
+        for id in ["b", "c", "d"] {
+            let (request, rx) = make_request(id, 64);
+            q.queue.enqueue(request).await;
+            rx.await.unwrap().expect("admitted without a queue");
+        }
+        assert_eq!(q.queue.pending_count(), 0);
     }
 }
