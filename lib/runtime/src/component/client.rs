@@ -358,6 +358,8 @@ struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
     update_lock: StdMutex<()>,
     instance_avail_tx: tokio::sync::watch::Sender<Vec<u64>>,
+    /// Bumped on every routing snapshot change, so queued work can recheck eligibility.
+    routing_generation_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl RoutingInstancesState {
@@ -370,6 +372,7 @@ impl RoutingInstancesState {
                 snapshot: ArcSwap::from_pointee(snapshot),
                 update_lock: StdMutex::new(()),
                 instance_avail_tx,
+                routing_generation_tx: tokio::sync::watch::channel(0).0,
             },
             instance_avail_rx,
         )
@@ -400,6 +403,12 @@ impl RoutingInstancesState {
                 .sharing_unchanged_sets(&current),
         );
         self.snapshot.store(next);
+        self.bump_generation();
+    }
+
+    fn bump_generation(&self) {
+        self.routing_generation_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     fn update(
@@ -411,6 +420,7 @@ impl RoutingInstancesState {
         let current = self.snapshot.load();
         let next = Arc::new(update(&current).sharing_unchanged_sets(&current));
         self.snapshot.store(next.clone());
+        self.bump_generation();
         if publish_routable_ids {
             self.publish_routable_ids(&next);
         }
@@ -467,6 +477,9 @@ impl RoutingInstancesState {
         }
 
         self.snapshot.store(next);
+        if effective_changed {
+            self.bump_generation();
+        }
         effective_changed
     }
 
@@ -483,6 +496,7 @@ impl RoutingInstancesState {
                 .sharing_unchanged_sets(&current),
         );
         self.snapshot.store(next);
+        self.bump_generation();
     }
 
     fn overload_reconciliation_needed(&self) -> bool {
@@ -874,6 +888,12 @@ impl Client {
     pub fn clear_overloaded_instances_for_removed(&self, removed_instance_ids: &[u64]) {
         self.routing_instances
             .clear_overloaded_for_removed(removed_instance_ids);
+    }
+
+    /// Changes whenever the overloaded/inhibited/discovered sets change. Waiters
+    /// (the KV router queue) use it to recheck parked requests without polling.
+    pub fn subscribe_routing_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.routing_instances.routing_generation_tx.subscribe()
     }
 
     pub fn overloaded_instance_ids(&self) -> Option<Arc<HashSet<u64>>> {
@@ -2205,6 +2225,38 @@ mod tests {
         );
         state.decrement(worker_id);
         assert_eq!(state.load(worker_id), 0);
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_routing_changes_signal_only_on_overload_set_change() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let ns = drt.namespace("test_routing_changes".to_string()).unwrap();
+        let component = ns.component("test_component".to_string()).unwrap();
+        let endpoint = component.endpoint("test_endpoint".to_string());
+        let client = endpoint.client().await.unwrap();
+        let mut changes = client.subscribe_routing_changes();
+        changes.mark_unchanged();
+
+        assert!(client.set_overloaded_instances(&[7]));
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        // Same set: no wake-up for waiters.
+        assert!(!client.set_overloaded_instances(&[7]));
+        assert!(!changes.has_changed().unwrap());
+
+        // Recovery (worker drops below thresholds) must wake waiters.
+        assert!(client.set_overloaded_instances(&[]));
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        client.mark_overloaded_immediate(9);
+        assert!(changes.has_changed().unwrap());
 
         rt.shutdown();
     }

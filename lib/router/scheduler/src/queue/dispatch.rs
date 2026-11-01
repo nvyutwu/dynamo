@@ -52,7 +52,8 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     gate: Option<&'a dyn DispatchGate>,
     /// The earliest recheck a held head asked for.
     gate_recheck_at: &'a Cell<Option<Instant>>,
-    reject: Option<&'a RejectThresholdsProvider>,
+    reject: Option<BusyThresholds>,
+    unroutable: Option<Arc<HashSet<WorkerId>>>,
     full_ranks: &'a mut FullRankCounts,
     /// Whether this pass has recorded `full_ranks` yet.
     full_ranks_fresh: bool,
@@ -88,7 +89,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             };
         }
         if has_exclusive_target && !self.full_ranks_fresh {
-            let rejecting = reset_full_ranks(self.full_ranks, reject_limits(self.reject));
+            let rejecting = reset_full_ranks(self.full_ranks, self.reject);
             if let Some(full_ranks) = rejecting {
                 self.slots
                     .record_full_worker_ranks_at(self.decay_now, full_ranks);
@@ -101,12 +102,20 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             self.workers,
             self.full_ranks,
             false,
-            |configs, routing, _, _, _| {
+            |configs, routing, base, _, _| {
                 if !all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
                     configs,
                     class.busy_thresholds,
-                    routing,
+                    HostBusy {
+                        unroutable: self.unroutable.as_deref(),
+                        reject: self.reject,
+                    },
+                    if routing.has_affinity_target() {
+                        routing
+                    } else {
+                        base
+                    },
                 ) {
                     LaneCheck::Dispatch
                 } else if has_exclusive_target
@@ -177,13 +186,22 @@ impl<
         let gate_recheck_at = Cell::new(self.gate_recheck_at);
         self.class_room.clear();
         self.class_room.resize(self.pending.class_count(), None);
+        let queueing = gate.is_some()
+            || self
+                .profile
+                .classes()
+                .iter()
+                .any(PolicyClassConfig::queueing_enabled);
         let mut pass = DispatchPass {
             slots: &self.slots,
             eligibility: &self.eligibility,
             workers: &self.workers_with_configs,
             gate,
             gate_recheck_at: &gate_recheck_at,
-            reject: self.reject_thresholds.as_ref(),
+            reject: queueing
+                .then(|| reject_limits(self.reject_thresholds.as_ref()))
+                .flatten(),
+            unroutable: queueing.then(|| self.eligibility.unroutable()).flatten(),
             full_ranks: &mut self.gate_full_ranks,
             full_ranks_fresh: false,
             class_room: &mut self.class_room,
@@ -322,15 +340,23 @@ impl<
                 policy_class = self.profile.class(class_index).name,
                 "scheduling request from pending queue"
             );
+            let admit_now = Instant::now();
+            // Admission within the enqueue's own actor turn is "on arrival", not a wait.
+            let queue_wait = (queued.enqueue_turn != self.turn_prepared.turn())
+                .then(|| admit_now.saturating_duration_since(queued.enqueue_at));
             let context = AdmissionContext {
                 class_index,
                 due_at: queued.due_at,
                 attempt_tx: queued.attempt_tx,
                 lifecycle_transfer: queued.lifecycle_transfer,
+                queue_wait,
             };
             // Admission checks the due time again before selection and before booking or
             // delivery.
-            let admission = self.admit_one(context, queued.request, Instant::now(), prepared);
+            let admission = self.admit_one(context, queued.request, admit_now, prepared);
+            if let Some(waited) = queue_wait.filter(|_| admission != Admission::Refused) {
+                self.observe_wait(class_index, waited, true);
+            }
             self.pending.settle(charge, admission != Admission::Refused);
         }
     }

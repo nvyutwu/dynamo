@@ -780,6 +780,7 @@ policy_classes:
             pending_count: 1,
             pending_isl_tokens: 64,
             pending_cached_tokens: 0,
+            ..Default::default()
         })
     );
 }

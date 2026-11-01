@@ -46,7 +46,7 @@ impl AdmissionLifecycleTransfer {
         }
     }
 
-    fn disarm(&self) {
+    pub(super) fn disarm(&self) {
         *self.state.lock() = AdmissionLifecycleState::Disarmed;
     }
 
@@ -375,7 +375,7 @@ impl<
         }
         if !unmanaged_request_ids.is_empty() {
             for class_index in 0..self.profile.classes().len() {
-                let (_, class_head_removed) =
+                let (removed, class_head_removed) =
                     self.pending.take_if_in_class(class_index, |queued| {
                         queued
                             .request
@@ -383,6 +383,7 @@ impl<
                             .tracked_request_id()
                             .is_some_and(|request_id| unmanaged_request_ids.contains(request_id))
                     });
+                self.count_cancelled(class_index, removed.len());
                 removed_ready_head |= class_head_removed;
             }
         }

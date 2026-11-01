@@ -185,6 +185,8 @@ pub struct SchedulingResponse {
     /// Fields the routing task logs the selection with; see
     /// [`crate::protocols::WorkerSelectionResult::log_fields`].
     pub log_fields: Option<SelectionLogFields>,
+    /// Time spent parked in the router queue; `None` when admitted on arrival.
+    pub queue_wait: Option<std::time::Duration>,
 }
 
 /// A scheduling response paired with its admission attempt. Hosts that track request

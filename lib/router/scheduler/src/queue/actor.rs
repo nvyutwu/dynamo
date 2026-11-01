@@ -25,6 +25,15 @@ impl<
                 .into_iter()
                 .chain(self.gate_recheck_at)
                 .min();
+            let maintenance_at = match self.maintenance_interval {
+                Some(interval) if self.pending.pending_count() == 0 => {
+                    // First tick lands one interval after the queue becomes non-empty.
+                    self.next_maintenance = Instant::now() + interval;
+                    None
+                }
+                Some(_) => Some(self.next_maintenance),
+                None => None,
+            };
             let has_affinity_backlog = self.pending.has_affinity_backlog();
             let command = tokio::select! {
                 command = self.commands.next() => command,
@@ -57,6 +66,14 @@ impl<
                     self.handle_update(gate_due.then_some(RecheckScope::All));
                     continue;
                 }
+                _ = async {
+                    if let Some(at) = maintenance_at {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if maintenance_at.is_some() => {
+                    self.maintain_pending();
+                    continue;
+                }
             };
             let Some(command) = command else { break };
             commands_since_cleanup += 1;
@@ -72,6 +89,16 @@ impl<
             let mut request = entry.into_payload().request;
             request.respond(Err(KvSchedulerError::SubscriberShutdown));
         }
+    }
+
+    /// Drop abandoned entries, then drain to any worker that freed or recovered.
+    /// Runs on a timer so draining does not depend on new arrivals or local completions.
+    fn maintain_pending(&mut self) {
+        if let Some(interval) = self.maintenance_interval {
+            self.next_maintenance = Instant::now() + interval;
+        }
+        self.sweep_cancelled();
+        self.handle_update(Some(RecheckScope::Capacity));
     }
 
     /// Applies one command, drains the work it made ready, and then answers it.

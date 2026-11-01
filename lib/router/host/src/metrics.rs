@@ -53,7 +53,7 @@ fn router_metric(suffix: &str) -> String {
 }
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use prometheus::{
-    HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
 
 use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
@@ -175,6 +175,8 @@ pub struct RouterQueueMetrics {
     pub backpressure_total: IntCounterVec,
     pub received_total: IntCounterVec,
     pub rejected_total: IntCounterVec,
+    pub wait_seconds: HistogramVec,
+    pub cancelled_total: IntCounterVec,
 }
 
 #[derive(Clone)]
@@ -192,6 +194,8 @@ pub struct RouterQueueMetricHandles {
     reported_received: Arc<std::sync::atomic::AtomicU64>,
     reported_due_time_passed: Arc<std::sync::atomic::AtomicU64>,
     reported_queue_size_exceeded: Arc<std::sync::atomic::AtomicU64>,
+    pub max_wait_rejections: IntCounter,
+    pub cancelled: IntCounter,
 }
 
 pub static ROUTER_QUEUE_METRICS: LazyLock<RouterQueueMetrics> = LazyLock::new(|| {
@@ -249,6 +253,26 @@ pub static ROUTER_QUEUE_METRICS: LazyLock<RouterQueueMetrics> = LazyLock::new(||
             &[labels::MODEL, labels::WORKER_TYPE, "policy_class", "reason"],
         )
         .expect("Failed to create router_queue_backpressure_total counter"),
+        wait_seconds: HistogramVec::new(
+            HistogramOpts::new(
+                format!("{}_router_queue_wait_seconds", name_prefix::FRONTEND),
+                "Time requests spent parked in the router queue, by outcome (admitted|max_wait)",
+            )
+            .buckets(vec![
+                0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 180.0,
+                240.0, 300.0, 600.0,
+            ]),
+            &[labels::MODEL, labels::WORKER_TYPE, "outcome"],
+        )
+        .expect("Failed to create router_queue_wait_seconds histogram"),
+        cancelled_total: IntCounterVec::new(
+            Opts::new(
+                format!("{}_router_queue_cancelled_total", name_prefix::FRONTEND),
+                "Queued requests removed because the client went away before dispatch",
+            ),
+            &[labels::MODEL, labels::WORKER_TYPE, "policy_class"],
+        )
+        .expect("Failed to create router_queue_cancelled_total counter"),
     }
 });
 
@@ -283,7 +307,14 @@ impl RouterQueueMetrics {
             reported_received: Arc::default(),
             reported_due_time_passed: Arc::default(),
             reported_queue_size_exceeded: Arc::default(),
+            max_wait_rejections: rejection("max_wait"),
+            cancelled: self.cancelled_total.with_label_values(&queue_labels),
         }
+    }
+
+    pub fn wait_histogram(&self, model: &str, worker_type: &str, outcome: &str) -> Histogram {
+        self.wait_seconds
+            .with_label_values(&[model, worker_type, outcome])
     }
 }
 
@@ -327,6 +358,8 @@ pub fn register_router_queue_metrics(
     registry.register(Box::new(m.backpressure_total.clone()))?;
     registry.register(Box::new(m.received_total.clone()))?;
     registry.register(Box::new(m.rejected_total.clone()))?;
+    registry.register(Box::new(m.wait_seconds.clone()))?;
+    registry.register(Box::new(m.cancelled_total.clone()))?;
     Ok(())
 }
 
@@ -1079,6 +1112,16 @@ mod tests {
                 &[labels::MODEL, labels::WORKER_TYPE, "policy_class", "reason"],
             )
             .unwrap(),
+            wait_seconds: HistogramVec::new(
+                HistogramOpts::new("test_router_queue_wait_seconds", "wait"),
+                &[labels::MODEL, labels::WORKER_TYPE, "outcome"],
+            )
+            .unwrap(),
+            cancelled_total: IntCounterVec::new(
+                Opts::new("test_router_queue_cancelled_total", "cancelled"),
+                &[labels::MODEL, labels::WORKER_TYPE, "policy_class"],
+            )
+            .unwrap(),
         };
         registry
             .register(Box::new(metrics.pending_requests.clone()))
@@ -1124,6 +1167,7 @@ dynamo_frontend_router_admission_rejected_total{model=\"model\",policy_class=\"d
 # HELP dynamo_frontend_router_queue_backpressure_total Total number of router scheduler queue backpressure rejections
 # TYPE dynamo_frontend_router_queue_backpressure_total counter
 dynamo_frontend_router_queue_backpressure_total{model=\"model\",policy_class=\"default\",reason=\"cached_token_limit\",worker_type=\"decode\"} 0
+dynamo_frontend_router_queue_backpressure_total{model=\"model\",policy_class=\"default\",reason=\"max_wait\",worker_type=\"decode\"} 0
 dynamo_frontend_router_queue_backpressure_total{model=\"model\",policy_class=\"default\",reason=\"raw_isl_token_limit\",worker_type=\"decode\"} 0
 dynamo_frontend_router_queue_backpressure_total{model=\"model\",policy_class=\"default\",reason=\"request_limit\",worker_type=\"decode\"} 0
 # HELP dynamo_frontend_router_queue_pending_cached_tokens Estimated cached tokens for requests pending in the router scheduler queue

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::Path;
+use std::time::Duration;
 
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
@@ -309,6 +310,8 @@ struct RawPolicyClassConfig {
     request_queue_limit_per_worker: Option<usize>,
     raw_isl_token_queue_limit_per_worker: Option<usize>,
     cached_token_queue_limit_per_worker: Option<usize>,
+    #[serde(default)]
+    max_queue_wait_ms: Option<u64>,
 }
 
 fn default_class_queue_policy() -> RouterQueuePolicy {
@@ -386,6 +389,13 @@ fn resolve_policy_class(
         })?),
     };
 
+    if raw.max_queue_wait_ms == Some(0) {
+        return Err(RouterPolicyConfigError::Validation(format!(
+            "{location} policy class {:?} max_queue_wait_ms must be greater than zero",
+            raw.name
+        )));
+    }
+
     if raw.prefill_busy_threshold.is_some() {
         tracing::warn!(
             policy_class = %raw.name,
@@ -405,6 +415,7 @@ fn resolve_policy_class(
         request_queue_limit_per_worker: raw.request_queue_limit_per_worker,
         raw_isl_token_queue_limit_per_worker: raw.raw_isl_token_queue_limit_per_worker,
         cached_token_queue_limit_per_worker: raw.cached_token_queue_limit_per_worker,
+        max_queue_wait: raw.max_queue_wait_ms.map(Duration::from_millis),
     })
 }
 

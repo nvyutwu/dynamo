@@ -993,6 +993,10 @@ impl KvRouter {
             );
         }
 
+        selection.recheck_queue_on(
+            client.subscribe_routing_changes(),
+            cancellation_token.child_token(),
+        );
         // Inbound lifecycle events start only now that their consumer can
         // release bookings.
         replica_ingress.start().await;

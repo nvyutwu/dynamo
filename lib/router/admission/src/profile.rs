@@ -82,6 +82,7 @@ pub struct PolicyClassConfig {
     pub request_queue_limit_per_worker: Option<usize>,
     pub raw_isl_token_queue_limit_per_worker: Option<usize>,
     pub cached_token_queue_limit_per_worker: Option<usize>,
+    pub max_queue_wait: Option<Duration>,
 }
 
 impl PolicyClassConfig {
@@ -103,6 +104,12 @@ impl PolicyClassConfig {
         self.request_queue_limit_per_worker == Some(0)
             || self.raw_isl_token_queue_limit_per_worker == Some(0)
             || self.cached_token_queue_limit_per_worker == Some(0)
+    }
+
+    fn has_queue_limit(&self) -> bool {
+        self.request_queue_limit_per_worker.is_some()
+            || self.raw_isl_token_queue_limit_per_worker.is_some()
+            || self.cached_token_queue_limit_per_worker.is_some()
     }
 
     /// When this class's TTFT budget runs out for a request that entered the router at
@@ -190,6 +197,7 @@ impl PolicyProfile {
             request_queue_limit_per_worker: None,
             raw_isl_token_queue_limit_per_worker: None,
             cached_token_queue_limit_per_worker: None,
+            max_queue_wait: None,
         };
         Self {
             class_indices: HashMap::from([(class.name.clone(), 0)]),
@@ -228,6 +236,25 @@ impl PolicyProfile {
     pub fn resolve_class_index_strict(&self, requested: &str) -> Option<usize> {
         self.class_indices.get(requested).copied()
     }
+
+    /// Bounds every queueing class that leaves the bound unset, so no setting
+    /// yields an unbounded router queue. Explicit YAML limits win.
+    pub fn with_default_queue_bounds(
+        mut self,
+        max_pending_per_worker: Option<usize>,
+        max_queue_wait: Option<Duration>,
+    ) -> Self {
+        for class in self.classes.iter_mut().filter(|c| c.queueing_enabled()) {
+            if !class.has_queue_limit() {
+                class.request_queue_limit_per_worker = max_pending_per_worker;
+            }
+            let expires_budget = class.expires_class_budget() && class.slo_ttft_ms.is_some();
+            if class.max_queue_wait.is_none() && !expires_budget {
+                class.max_queue_wait = max_queue_wait;
+            }
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +272,7 @@ mod tests {
             request_queue_limit_per_worker: None,
             raw_isl_token_queue_limit_per_worker: None,
             cached_token_queue_limit_per_worker: None,
+            max_queue_wait: None,
         }
     }
 

@@ -29,6 +29,7 @@ impl SelectedWorkerForRequest {
             potential_decode_blocks: selection.potential_decode_blocks,
             selection_trace: self.selection_trace,
             log_fields: selection.log_fields,
+            queue_wait: None,
         }
     }
 }
@@ -230,6 +231,8 @@ impl<
         )
     }
 
+    // Advisory query path: it books nothing, so it does not apply the bounded queue's busy
+    // definition (overloaded / max_num_seqs / prefill threshold) and never parks a request.
     pub(super) fn select_without_admission_inner(
         &mut self,
         request: SchedulingRequest,
@@ -288,7 +291,8 @@ impl<
         };
 
         let non_max_overlap_selection = selected.non_max_overlap_selection.take();
-        let response = selected.into_response(request);
+        let mut response = selected.into_response(request);
+        response.queue_wait = context.queue_wait;
 
         if !request.mode.is_tracked() {
             if context
@@ -356,6 +360,7 @@ impl<
             due_at,
             attempt_tx,
             lifecycle_transfer,
+            queue_wait: _,
         } = context;
         if request.response_is_closed() {
             tracing::debug!(

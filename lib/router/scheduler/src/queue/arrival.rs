@@ -48,6 +48,7 @@ impl<
             due_at,
             attempt_tx,
             lifecycle_transfer,
+            queue_wait: None,
         };
         let class = self.profile.class(class_index);
         let mut limits_now = decay_now;
@@ -73,18 +74,27 @@ impl<
                         self.slots
                             .record_full_worker_ranks_at(decay_now, full_ranks);
                     }
+                    let unroutable = self.eligibility.unroutable();
                     self.eligibility.with(
                         &request,
                         request.affinity_target,
                         &self.workers_with_configs,
                         &self.gate_full_ranks,
                         false,
-                        |configs, eligibility, _, _, _| {
+                        |configs, eligibility, base, _, _| {
                             all_eligible_workers_full(
                                 &self.slots.worker_load_reader(decay_now),
                                 configs,
                                 class.busy_thresholds,
-                                eligibility,
+                                HostBusy {
+                                    unroutable: unroutable.as_deref(),
+                                    reject: reject_limits(self.reject_thresholds.as_ref()),
+                                },
+                                if eligibility.has_affinity_target() {
+                                    eligibility
+                                } else {
+                                    base
+                                },
                             )
                         },
                     )
@@ -195,6 +205,17 @@ impl<
                 };
                 continue;
             }
+            // Callers that already left must not hold queue capacity; sweep once and retry.
+            if self.profile.class(class_index).max_queue_wait.is_some()
+                && self.sweep_cancelled() > 0
+            {
+                exposed |= self.pending.has_backlog(class_index);
+                queued = QueuedRequest {
+                    request,
+                    ..rejected
+                };
+                continue;
+            }
             self.class_counters[class_index]
                 .rejected_queue_size_exceeded_total
                 .fetch_add(1, AtomicOrdering::Relaxed);
@@ -244,9 +265,85 @@ impl<
         let expired = self.pending.take_expired(class_index, now);
         let removed = !expired.is_empty();
         for entry in expired {
-            let mut request = entry.into_payload().request;
-            self.reject_due_time_passed(class_index, &mut request);
+            self.reject_expired_payload(class_index, entry.into_payload(), now);
         }
         removed && self.pending.has_backlog(class_index)
+    }
+
+    /// Max-wait expiry takes the overload path (QueueRejected); classifier deadlines stay
+    /// `DeadlineExceeded`.
+    fn reject_expired_payload(&self, class_index: usize, queued: QueuedRequest, now: Instant) {
+        let mut request = queued.request;
+        let due_time_passed = queued.due_at.is_some_and(|due_at| due_at <= now);
+        let class = self.profile.class(class_index);
+        let Some(limit) = class.max_queue_wait.filter(|_| !due_time_passed) else {
+            self.reject_due_time_passed(class_index, &mut request);
+            return;
+        };
+        if request.response_is_closed() {
+            self.count_cancelled(class_index, 1);
+            return;
+        }
+        let waited = now.saturating_duration_since(queued.enqueue_at);
+        self.observe_wait(class_index, waited, false);
+        self.class_counters[class_index]
+            .expired_total
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        let policy_class = class.name.clone();
+        tracing::debug!(
+            %policy_class,
+            limit_ms = limit.as_millis() as u64,
+            waited_ms = waited.as_millis() as u64,
+            "router queue expired request past max wait"
+        );
+        request.respond(Err(KvSchedulerError::QueueRejected(QueueRejection {
+            policy_class,
+            limit_kind: QueueLimitKind::MaxWaitMs,
+            current: waited.as_millis() as usize,
+            limit: limit.as_millis() as usize,
+        })));
+    }
+
+    /// Removes entries whose caller already dropped the response channel.
+    pub(super) fn sweep_cancelled(&mut self) -> usize {
+        let mut cancelled = 0;
+        for class_index in 0..self.pending.class_count() {
+            let (removed, _) = self
+                .pending
+                .take_if_in_class(class_index, |queued| queued.request.response_is_closed());
+            cancelled += removed.len();
+            self.count_cancelled(class_index, removed.len());
+            for entry in removed {
+                // A later lease drop must not remove a retry queued under the same id.
+                if let Some(transfer) = entry.into_payload().lifecycle_transfer {
+                    transfer.disarm();
+                }
+            }
+        }
+        cancelled
+    }
+
+    pub(super) fn count_cancelled(&self, class_index: usize, count: usize) {
+        if count > 0 {
+            self.class_counters[class_index]
+                .cancelled_total
+                .fetch_add(count as u64, AtomicOrdering::Relaxed);
+        }
+    }
+
+    pub(super) fn observe_wait(&self, class_index: usize, waited: Duration, admitted: bool) {
+        let counters = &self.class_counters[class_index];
+        let waited_us = waited.as_micros().min(u64::MAX as u128) as u64;
+        counters
+            .wait_us_max
+            .fetch_max(waited_us, AtomicOrdering::Relaxed);
+        if admitted {
+            counters
+                .admitted_total
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            counters
+                .wait_us_total
+                .fetch_add(waited_us, AtomicOrdering::Relaxed);
+        }
     }
 }

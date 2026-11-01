@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -262,6 +262,8 @@ pub enum QueueLimitKind {
     Requests,
     RawIslTokens,
     CachedTokens,
+    /// `current`/`limit` are milliseconds waited and allowed.
+    MaxWaitMs,
 }
 
 impl std::fmt::Display for QueueLimitKind {
@@ -270,6 +272,7 @@ impl std::fmt::Display for QueueLimitKind {
             Self::Requests => formatter.write_str("requests"),
             Self::RawIslTokens => formatter.write_str("raw_isl_tokens"),
             Self::CachedTokens => formatter.write_str("cached_tokens"),
+            Self::MaxWaitMs => formatter.write_str("max_wait_ms"),
         }
     }
 }
@@ -586,6 +589,8 @@ struct PolicyClassQueue<T> {
     /// which runs on every worker free, never visits them. Empty without a gate, and every
     /// lookup checks that first: a router without a gate pays nothing for it.
     gate_held: FxHashSet<LaneId>,
+    max_wait: Option<Duration>,
+    wait_expiries: BTreeMap<u64, Instant>,
 }
 
 impl<T> PolicyClassQueue<T> {
@@ -691,6 +696,10 @@ impl<T> PolicyClassQueue<T> {
             }
             self.candidate_lane_heads.insert(new_head);
         }
+    }
+
+    fn next_wait_expiry(&self) -> Option<Instant> {
+        self.wait_expiries.first_key_value().map(|(_, &at)| at)
     }
 
     /// The key of the earliest due time at which an entry of the class expires.
@@ -1265,7 +1274,6 @@ impl<T> PolicyQueue<T> {
                 .cloned()
                 .map(|config| PolicyClassQueue {
                     head_expiry: class_budget_expiry && config.expires_class_budget(),
-                    config,
                     pending: BinaryHeap::new(),
                     ready_by_lane: FxHashMap::default(),
                     blocked_lanes: FxHashMap::default(),
@@ -1281,6 +1289,9 @@ impl<T> PolicyQueue<T> {
                     due_entries: BTreeSet::new(),
                     expiring_roots: BTreeSet::new(),
                     gate_held: FxHashSet::default(),
+                    max_wait: config.max_queue_wait.filter(|_| class_budget_expiry),
+                    wait_expiries: BTreeMap::new(),
+                    config,
                 })
                 .collect(),
             round_cursor: 0,
@@ -1335,9 +1346,11 @@ impl<T> PolicyQueue<T> {
     /// The earliest due time at which an entry of the class expires.
     pub fn next_due_at(&self, class_index: usize) -> Option<Instant> {
         // A deadline before the origin has the origin's key, so it is due at the origin.
-        self.classes[class_index]
-            .next_due()?
-            .due_at(self.deadline_origin)
+        let class = &self.classes[class_index];
+        let due_at = class
+            .next_due()
+            .and_then(|due| due.due_at(self.deadline_origin));
+        due_at.into_iter().chain(class.next_wait_expiry()).min()
     }
 
     /// The earliest due time at which any entry expires. An empty queue, and one that never
@@ -1350,8 +1363,15 @@ impl<T> PolicyQueue<T> {
             .classes
             .iter()
             .filter_map(|class| class.next_due())
-            .min()?;
-        due.due_at(self.deadline_origin)
+            .min();
+        due.and_then(|due| due.due_at(self.deadline_origin))
+            .into_iter()
+            .chain(
+                self.classes
+                    .iter()
+                    .filter_map(PolicyClassQueue::next_wait_expiry),
+            )
+            .min()
     }
 
     /// The due time at which an entry enqueued with `metadata` would expire: its explicit
@@ -1487,6 +1507,12 @@ impl<T> PolicyQueue<T> {
         if expires || (class.head_expiry && due != DueKey::NONE) {
             self.expiry_queued = true;
         }
+        if let Some(max_wait) = class.max_wait {
+            class
+                .wait_expiries
+                .insert(enqueue_seq, Instant::now() + max_wait);
+            self.expiry_queued = true;
+        }
         let entry = PolicyQueueEntry {
             class_index,
             priority: QueuePriority {
@@ -1541,13 +1567,16 @@ impl<T> PolicyQueue<T> {
                 .range(..=(now_key, u64::MAX))
                 .map(|&(_, enqueue_seq)| enqueue_seq)
                 .collect();
-            return self.take_sequences(class_index, &expired).0;
+            let mut expired = self.take_sequences(class_index, &expired).0;
+            expired.extend(self.take_waited_out(class_index, now));
+            return expired;
         }
         let mut expired = Vec::new();
         while let Some(&root) = class.expiring_roots.first()
             && root.due <= now_key
         {
             let entry = class.pop_expiring_root(root.lane);
+            class.wait_expiries.remove(&entry.enqueue_seq);
             subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
             expired.push(entry);
@@ -1555,7 +1584,18 @@ impl<T> PolicyQueue<T> {
         if class.ready_is_empty() {
             class.deficit = 0;
         }
+        expired.extend(self.take_waited_out(class_index, now));
         expired
+    }
+
+    fn take_waited_out(&mut self, class_index: usize, now: Instant) -> Vec<PolicyQueueEntry<T>> {
+        let waited_out = self.classes[class_index]
+            .wait_expiries
+            .iter()
+            .take_while(|&(_, &expires_at)| expires_at <= now)
+            .map(|(&enqueue_seq, _)| enqueue_seq)
+            .collect();
+        self.take_sequences(class_index, &waited_out).0
     }
 
     /// Removes and returns the class's entries with these enqueue sequences, from anywhere in
@@ -1597,6 +1637,7 @@ impl<T> PolicyQueue<T> {
             subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
             remove_due_time(&mut class.due_entries, entry);
+            class.wait_expiries.remove(&entry.enqueue_seq);
         }
         if class.ready_is_empty() {
             class.deficit = 0;
@@ -1794,6 +1835,7 @@ impl<T> PolicyQueue<T> {
         subtract_stats(&class.stats.0, entry.snapshot());
         self.pending_count -= 1;
         remove_due_time(&mut class.due_entries, &entry);
+        class.wait_expiries.remove(&entry.enqueue_seq);
         if class.ready_is_empty() {
             class.deficit = 0;
         }
@@ -1989,13 +2031,22 @@ impl<T> PolicyQueue<T> {
                 .filter_map(|entry| entry.expiry_key().map(|key| (key, entry.enqueue_seq)))
                 .collect::<BTreeSet<_>>();
             assert_eq!(indexed, class.due_entries);
+            let waiting = entries
+                .iter()
+                .filter(|_| class.max_wait.is_some())
+                .map(|entry| entry.enqueue_seq)
+                .collect::<BTreeSet<_>>();
+            assert!(waiting.iter().eq(class.wait_expiries.keys()));
             assert!(!class.head_expiry || class.due_entries.is_empty());
             let roots = std::iter::once(None)
                 .chain(class.ready_by_lane.keys().copied().map(Some))
                 .filter_map(|lane| class.expiring_root(lane))
                 .collect::<BTreeSet<_>>();
             assert_eq!(roots, class.expiring_roots);
-            assert!(self.expiry_queued || (roots.is_empty() && indexed.is_empty()));
+            assert!(
+                self.expiry_queued
+                    || (roots.is_empty() && indexed.is_empty() && class.wait_expiries.is_empty())
+            );
         }
         assert_eq!(self.pending_count(), queued);
     }
