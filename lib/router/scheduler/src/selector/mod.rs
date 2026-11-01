@@ -10,12 +10,17 @@ use std::{cell::OnceCell, collections::HashMap};
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 use std::cell::Cell;
 
+mod decision_trace;
 mod derive;
 #[cfg(test)]
 mod policy_tests;
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 mod reference;
 
+use decision_trace::{
+    decision_trace_for_selection, router_decision_trace_enabled, router_decision_trace_sample_rate,
+    traced_request,
+};
 pub use derive::{WorkerCapacityExt, WorkerInfoExt, WorkerLoadInputExt};
 
 #[cfg(any(test, feature = "testing", feature = "bench"))]
@@ -753,6 +758,7 @@ fn selection_result(
             .potential_decode_blocks_after_admission(worker, block_size),
         kv_transfer_source,
         log_fields: None,
+        decision_trace: None,
     }
 }
 
@@ -912,29 +918,50 @@ fn select_with_policy<C: WorkerConfigLike>(
         }
         rows
     });
-    let picked: Picked = match policy.select_rows(&selection_request, &source, prepared, trace) {
-        Ok(RowPick {
-            worker,
-            cost,
-            max_raw_cached_tokens,
-            trace,
-        }) => Some((
-            worker,
-            cost,
-            trace,
-            source
-                .request
-                .mode
-                .is_tracked()
-                .then_some(max_raw_cached_tokens as usize),
-        )),
-        Err(SelectionFailure::NoCandidates) => None,
-        Err(SelectionFailure::AllFiltered) => {
-            return Err(KvSchedulerError::AllEligibleWorkersFiltered);
-        }
-        Err(SelectionFailure::Policy(error)) => return Err(error.into()),
-    };
-    finish_selection(&source, policy.worker_label(), picked)
+    let explain = router_decision_trace_enabled()
+        && source.eligibility.pinned_worker().is_none()
+        && traced_request(source.request, router_decision_trace_sample_rate());
+    let mut decision = None;
+    let picked: Picked =
+        match policy.select_rows(&selection_request, &source, prepared, trace, explain) {
+            Ok(RowPick {
+                worker,
+                cost,
+                max_raw_cached_tokens,
+                trace,
+                decision: explained,
+            }) => {
+                decision = explained;
+                Some((
+                    worker,
+                    cost,
+                    trace,
+                    source
+                        .request
+                        .mode
+                        .is_tracked()
+                        .then_some(max_raw_cached_tokens as usize),
+                ))
+            }
+            Err(SelectionFailure::NoCandidates) => None,
+            Err(SelectionFailure::AllFiltered) => {
+                return Err(KvSchedulerError::AllEligibleWorkersFiltered);
+            }
+            Err(SelectionFailure::Policy(error)) => return Err(error.into()),
+        };
+    let (mut result, selection_trace) = finish_selection(&source, policy.worker_label(), picked)?;
+    result.decision_trace = decision
+        .and_then(|decision| {
+            decision_trace_for_selection(
+                policy.worker_label(),
+                source.workers,
+                source.request,
+                source.block_size,
+                decision,
+            )
+        })
+        .map(Box::new);
+    Ok((result, selection_trace))
 }
 
 /// Select with the reference scorer and picker, which read the request directly.

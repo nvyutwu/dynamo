@@ -22,6 +22,12 @@ pub struct SelectionTraceRow {
     pub cost: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickDecision {
+    pub row: usize,
+    pub rows: Vec<SelectionTraceRow>,
+}
+
 /// Per-candidate costs captured for one worker selection.
 ///
 /// Rows are unordered. When `rows.len() < candidate_count`, the selection was

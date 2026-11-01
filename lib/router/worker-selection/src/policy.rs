@@ -14,8 +14,8 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 use crate::DefaultWorkerPicker;
 use crate::{
-    HostedWorkerPicker, SelectionConfig, SelectionTrace, SelectionTraceRow, SelectionTraceSpec,
-    WorkerSelectionPolicyError,
+    HostedWorkerPicker, PickDecision, SelectionConfig, SelectionTrace, SelectionTraceRow,
+    SelectionTraceSpec, WorkerSelectionPolicyError,
 };
 
 use crate::runtime::RuntimePolicyState;
@@ -76,6 +76,7 @@ pub struct RowPick {
     pub max_raw_cached_tokens: u32,
     /// The retained per-candidate costs, when a trace was requested.
     pub trace: Option<SelectionTrace>,
+    pub decision: Option<PickDecision>,
 }
 
 /// Why a policy picked no row. The kernel maps it onto its own error; a hosted picker
@@ -442,6 +443,7 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
         source: &S,
         prepared: Option<PreparedRows>,
         trace: Option<SelectionTraceSpec>,
+        explain: bool,
     ) -> Result<RowPick, SelectionFailure> {
         // With the reference policy compiled out the match has one arm; clippy then asks for a
         // `let`, which would not compile with it in.
@@ -477,6 +479,7 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
             self.worker_label,
             has_eligible_worker,
             trace,
+            explain,
         )
     }
 
@@ -722,6 +725,7 @@ impl ComposedPolicyState {
         worker_label: &'static str,
         has_eligible_worker: bool,
         trace: Option<SelectionTraceSpec>,
+        explain: bool,
     ) -> Result<RowPick, SelectionFailure> {
         let Self {
             picker,
@@ -802,11 +806,16 @@ impl ComposedPolicyState {
         let trace = trace.map(|spec| {
             build_selection_trace(candidates, row, info.pinned_worker().is_some(), spec)
         });
+        let decision = explain.then(|| PickDecision {
+            row,
+            rows: candidates.iter().map(selection_trace_row).collect(),
+        });
         Ok(RowPick {
             worker: candidate.worker,
             cost: candidate.cost,
             max_raw_cached_tokens: *max_raw_cached_tokens,
             trace,
+            decision,
         })
     }
 }
@@ -969,6 +978,13 @@ impl PreparedRows {
     }
 }
 
+fn selection_trace_row(candidate: &ScoredWorkerCandidate) -> SelectionTraceRow {
+    SelectionTraceRow {
+        worker: candidate.worker,
+        cost: candidate.cost,
+    }
+}
+
 /// Copy the retained candidate costs out of the policy's scratch rows in one pass.
 ///
 /// Keeps every candidate when `spec.top_k` is zero or not below the candidate count;
@@ -982,12 +998,8 @@ fn build_selection_trace(
     spec: SelectionTraceSpec,
 ) -> SelectionTrace {
     let candidate_count = candidates.len();
-    let row_of = |candidate: &ScoredWorkerCandidate| SelectionTraceRow {
-        worker: candidate.worker,
-        cost: candidate.cost,
-    };
     let rows = if spec.top_k == 0 || spec.top_k >= candidate_count {
-        candidates.iter().map(row_of).collect()
+        candidates.iter().map(selection_trace_row).collect()
     } else {
         let mut rows: Vec<SelectionTraceRow> = Vec::with_capacity(spec.top_k + 1);
         // Index into `rows` of the costliest retained row.
@@ -997,9 +1009,9 @@ fn build_selection_trace(
                 if rows.is_empty() || candidate.cost > rows[costliest].cost {
                     costliest = rows.len();
                 }
-                rows.push(row_of(candidate));
+                rows.push(selection_trace_row(candidate));
             } else if candidate.cost < rows[costliest].cost {
-                rows[costliest] = row_of(candidate);
+                rows[costliest] = selection_trace_row(candidate);
                 for (index, row) in rows.iter().enumerate() {
                     if row.cost > rows[costliest].cost {
                         costliest = index;
@@ -1009,7 +1021,7 @@ fn build_selection_trace(
         }
         let selected = &candidates[selected_row];
         if !rows.iter().any(|row| row.worker == selected.worker) {
-            rows.push(row_of(selected));
+            rows.push(selection_trace_row(selected));
         }
         rows
     };
@@ -1303,13 +1315,13 @@ mod row_source_tests {
 
         let empty = Table::new(Vec::new());
         assert!(matches!(
-            policy.select_rows(&request(), &empty, None, None),
+            policy.select_rows(&request(), &empty, None, None, false),
             Err(SelectionFailure::NoCandidates)
         ));
 
         let rejected = Table::new(vec![rank(0, 96, 6.0)]);
         assert!(matches!(
-            policy.select_rows(&request(), &rejected, None, None),
+            policy.select_rows(&request(), &rejected, None, None, false),
             Err(SelectionFailure::AllFiltered)
         ));
         // The rejected rank was built once, at the filter's inputs, and never again.
@@ -1333,6 +1345,7 @@ mod row_source_tests {
                 &table,
                 None,
                 Some(SelectionTraceSpec { top_k: 0 }),
+                false,
             )
             .unwrap();
 
@@ -1409,7 +1422,7 @@ mod row_source_tests {
         let rows_before = table.rows_built.get();
 
         let pick = policy
-            .select_rows(&request(), &table, Some(prepared), None)
+            .select_rows(&request(), &table, Some(prepared), None, false)
             .unwrap();
 
         assert_eq!(pick.worker, WorkerWithDpRank::from_worker_id(1));
@@ -1518,7 +1531,9 @@ mod row_source_tests {
                 Box::new(ProgressPicker { inputs, reads }),
             );
             assert_eq!(policy.required_worker_inputs(), inputs, "{case}");
-            let pick = policy.select_rows(&request, &table, None, None).unwrap();
+            let pick = policy
+                .select_rows(&request, &table, None, None, false)
+                .unwrap();
             assert_eq!(pick.worker, expected_worker, "{case}");
             assert_eq!(
                 *calls.borrow(),
@@ -1546,7 +1561,7 @@ mod row_source_tests {
         let table = Table::new(vec![rank(0, 0, 0.0)]);
 
         assert!(matches!(
-            policy.select_rows(&request(), &table, None, None),
+            policy.select_rows(&request(), &table, None, None, false),
             Err(SelectionFailure::Policy(
                 WorkerSelectionPolicyError::InvalidPickerRow {
                     row: 1,

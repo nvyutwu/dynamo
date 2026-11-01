@@ -185,6 +185,9 @@ pub struct SchedulingResponse {
     /// Fields the routing task logs the selection with; see
     /// [`crate::protocols::WorkerSelectionResult::log_fields`].
     pub log_fields: Option<SelectionLogFields>,
+    /// Populated only by opt-in routing-decision tracing
+    /// (`DYN_ROUTER_DECISION_TRACE_ENABLED`).
+    pub decision_trace: Option<Box<crate::protocols::RoutingDecisionTrace>>,
     /// Time spent parked in the router queue; `None` when admitted on arrival.
     pub queue_wait: Option<std::time::Duration>,
 }

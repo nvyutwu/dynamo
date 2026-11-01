@@ -29,6 +29,7 @@ impl SelectedWorkerForRequest {
             potential_decode_blocks: selection.potential_decode_blocks,
             selection_trace: self.selection_trace,
             log_fields: selection.log_fields,
+            decision_trace: selection.decision_trace,
             queue_wait: None,
         }
     }

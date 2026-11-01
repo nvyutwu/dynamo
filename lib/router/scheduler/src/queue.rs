@@ -1604,6 +1604,7 @@ mod tests {
                     .potential_decode_blocks_after_admission(worker, block_size),
                 kv_transfer_source: None,
                 log_fields: None,
+                decision_trace: None,
             })
         }
     }

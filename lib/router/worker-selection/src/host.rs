@@ -110,6 +110,7 @@ pub trait WorkerSelectionPolicyHostExt: sealed::Sealed + Sized {
         source: &S,
         prepared: Option<PreparedRows>,
         trace: Option<SelectionTraceSpec>,
+        explain: bool,
     ) -> Result<RowPick, SelectionFailure>;
 
     /// Take out this policy's picker for hosted selection, when the policy can run there:

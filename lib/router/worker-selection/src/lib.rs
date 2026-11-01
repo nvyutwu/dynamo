@@ -67,7 +67,7 @@ pub use selection_config::{
     validate_overlap_score_credit, validate_range,
 };
 pub use shared_cache::SharedCacheHits;
-pub use trace::{SelectionTrace, SelectionTraceRow, SelectionTraceSpec};
+pub use trace::{PickDecision, SelectionTrace, SelectionTraceRow, SelectionTraceSpec};
 
 /// Adds one finite cost contribution to each eligible worker.
 ///
