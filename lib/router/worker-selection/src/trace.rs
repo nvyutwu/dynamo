@@ -6,6 +6,8 @@
 
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
+use crate::PickExplanation;
+
 /// How many candidates a selection trace retains: the `top_k` lowest-cost rows
 /// plus the selected worker, or every candidate when `top_k` is zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,7 @@ pub struct SelectionTraceRow {
 pub struct PickDecision {
     pub row: usize,
     pub rows: Vec<SelectionTraceRow>,
+    pub explanation: Option<PickExplanation>,
 }
 
 /// Per-candidate costs captured for one worker selection.

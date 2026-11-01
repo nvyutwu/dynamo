@@ -809,6 +809,7 @@ impl ComposedPolicyState {
         let decision = explain.then(|| PickDecision {
             row,
             rows: candidates.iter().map(selection_trace_row).collect(),
+            explanation: picker.explain_pick(request, picker_input, row),
         });
         Ok(RowPick {
             worker: candidate.worker,

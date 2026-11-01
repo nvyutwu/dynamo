@@ -81,11 +81,29 @@ thread_local! {
 pub(super) struct DefaultPicker {
     temperature: f64,
     rng: Option<Arc<Mutex<fastrand::Rng>>>,
+    trace_policy: &'static str,
+    /// The policy's resolved parameters, reported by the opt-in routing-decision trace.
+    trace_parameters: Vec<(String, f64)>,
 }
 
 impl DefaultPicker {
     pub(super) fn new(temperature: f64, rng: Option<Arc<Mutex<fastrand::Rng>>>) -> Self {
-        Self { temperature, rng }
+        Self {
+            temperature,
+            rng,
+            trace_policy: "default",
+            trace_parameters: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_trace_parameters(
+        mut self,
+        policy: &'static str,
+        parameters: Vec<(String, f64)>,
+    ) -> Self {
+        self.trace_policy = policy;
+        self.trace_parameters = parameters;
+        self
     }
 }
 
@@ -125,6 +143,27 @@ impl WorkerPicker for DefaultPicker {
         let row = self.sample(candidates, &mut buffers);
         SAMPLING_BUFFERS.set(buffers);
         Ok(row)
+    }
+
+    /// The default policy's trace: minimum summed cost, or a softmax sample at nonzero
+    /// temperature, with the resolved scorer and picker parameters.
+    fn explain_pick(
+        &self,
+        _request: &WorkerSelectionRequest<'_>,
+        _input: WorkerInputView<'_>,
+        _row: usize,
+    ) -> Option<PickExplanation> {
+        Some(PickExplanation {
+            policy: self.trace_policy.to_string(),
+            reason: if self.temperature == 0.0 {
+                "minimum_cost".to_string()
+            } else {
+                "temperature_sample".to_string()
+            },
+            max_overlap_row: None,
+            row_overlap: Vec::new(),
+            parameters: self.trace_parameters.clone(),
+        })
     }
 }
 

@@ -101,10 +101,20 @@ fn policy_with_rng(
     worker_label: &'static str,
     rng: Option<Arc<Mutex<fastrand::Rng>>>,
 ) -> WorkerSelectionPolicy {
-    let picker = Box::new(picker::DefaultPicker::new(
-        parameters.router_temperature,
-        rng,
-    ));
+    // Resolved once per policy build; only the opt-in routing-decision trace reads them.
+    let trace_parameters = parameters
+        .snapshot()
+        .into_iter()
+        .filter_map(|(name, value)| value.as_f64().map(|value| (name, value)))
+        .collect();
+    let policy = match preset {
+        Preset::Default => "default",
+        Preset::Kvcr => KVCR_POLICY_TYPE,
+    };
+    let picker = Box::new(
+        picker::DefaultPicker::new(parameters.router_temperature, rng)
+            .with_trace_parameters(policy, trace_parameters),
+    );
     let scorer = match preset {
         Preset::Default => scorer::build(&parameters, worker_label),
         Preset::Kvcr => kvcr::build(&parameters, worker_label),

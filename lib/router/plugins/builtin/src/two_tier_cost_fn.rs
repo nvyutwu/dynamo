@@ -109,6 +109,8 @@ impl Parameters {
 thread_local! {
     /// Each row's active request count, read once per pick.
     static ACTIVE_REQUEST_COUNTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Per-row two-tier overlap, reused across selections so a pick does not allocate.
+    static ROW_OVERLAP: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
 fn least_loaded(load: &[u64], rows: impl Iterator<Item = usize>) -> Option<usize> {
@@ -120,50 +122,92 @@ fn effective_overlap(cache: WorkerCacheInput<'_>, host_cache_weight: f64) -> f64
     cache.device_overlap_blocks() + host_cache_weight * cache.host_overlap_blocks()
 }
 
+/// Branch names reported in the routing-decision trace. Stable strings; dashboards key on them.
+const REASON_LOAD_IMBALANCE: &str = "load_imbalance_least_loaded";
+const REASON_CACHE_TIER: &str = "cache_tier_least_loaded_among_max_overlap";
+const REASON_NO_CACHE_WINNER: &str = "least_loaded_no_cache_winner";
+
+/// One two-tier decision, with the quantities that determined it.
+struct Decision {
+    row: usize,
+    reason: &'static str,
+    /// Row holding the largest two-tier effective overlap (device + host_cache_weight * host).
+    max_overlap_row: usize,
+    max_overlap: f64,
+    cache_ratio: f64,
+    min_load: u64,
+    max_load: u64,
+}
+
 /// Apply the load gates, then weighted cache affinity, with least load as the fallback.
 ///
 /// `load` holds each row's active request count. Cache and load rows must describe the same
 /// candidates in the same order. Empty or mismatched inputs return `None`; a zero-block
-/// request falls back to least load.
-fn select_row(
+/// request falls back to least load. `row_overlap` receives each row's two-tier effective
+/// overlap, so the pick and its explanation rank workers from the same numbers.
+fn decide(
     parameters: &PolicyParameters,
     cache: WorkerCacheInputs<'_>,
     load: &[u64],
     request_blocks: u64,
-) -> Option<usize> {
+    row_overlap: &mut Vec<f64>,
+) -> Option<Decision> {
     if cache.is_empty() || cache.len() != load.len() {
         return None;
     }
 
-    let min_load = load.iter().copied().min()?;
-    let max_load = load.iter().copied().max()?;
-    if max_load.saturating_sub(min_load) > parameters.balance_abs_threshold as u64
-        && (max_load as f64) > parameters.balance_rel_threshold * (min_load as f64)
-    {
-        return least_loaded(load, 0..load.len());
-    }
-
-    let max_overlap = cache
-        .iter()
-        .map(|item| effective_overlap(item, parameters.host_cache_weight))
-        .max_by(f64::total_cmp)?;
+    row_overlap.clear();
+    row_overlap.extend(
+        cache
+            .iter()
+            .map(|item| effective_overlap(item, parameters.host_cache_weight)),
+    );
+    let max_overlap_row =
+        (0..row_overlap.len()).max_by(|a, b| row_overlap[*a].total_cmp(&row_overlap[*b]))?;
+    let max_overlap = row_overlap[max_overlap_row];
     let cache_ratio = if request_blocks == 0 {
         0.0
     } else {
         max_overlap / request_blocks as f64
     };
+    let min_load = load.iter().copied().min()?;
+    let max_load = load.iter().copied().max()?;
+    let decision = |row, reason| Decision {
+        row,
+        reason,
+        max_overlap_row,
+        max_overlap,
+        cache_ratio,
+        min_load,
+        max_load,
+    };
+
+    if max_load.saturating_sub(min_load) > parameters.balance_abs_threshold as u64
+        && (max_load as f64) > parameters.balance_rel_threshold * (min_load as f64)
+    {
+        return least_loaded(load, 0..load.len()).map(|row| decision(row, REASON_LOAD_IMBALANCE));
+    }
     if cache_ratio > parameters.cache_threshold {
+        // Recomputed identically to `max_overlap`, so the equality is exact, not a tolerance
+        // comparison on independently derived floats.
         return least_loaded(
             load,
-            cache.iter().enumerate().filter_map(|(row, item)| {
-                // Both values use the same expression, so exact equality is intentional.
-                (effective_overlap(item, parameters.host_cache_weight) == max_overlap)
-                    .then_some(row)
-            }),
-        );
+            row_overlap
+                .iter()
+                .enumerate()
+                .filter_map(|(row, overlap)| (*overlap == max_overlap).then_some(row)),
+        )
+        .map(|row| decision(row, REASON_CACHE_TIER));
     }
+    least_loaded(load, 0..load.len()).map(|row| decision(row, REASON_NO_CACHE_WINNER))
+}
 
-    least_loaded(load, 0..load.len())
+fn read_active_requests(input: WorkerInputView<'_>, load: &mut Vec<u64>) -> Option<()> {
+    load.clear();
+    for row in 0..input.len() {
+        load.push(input.active_requests(row)?);
+    }
+    Some(())
 }
 
 struct TwoTierCostFnPicker {
@@ -187,14 +231,81 @@ impl WorkerPicker for TwoTierCostFnPicker {
             .cache()
             .ok_or_else(|| WorkerSelectionPolicyError::failed("cache input unavailable"))?;
         ACTIVE_REQUEST_COUNTS.with_borrow_mut(|load| {
-            load.clear();
-            for row in 0..input.len() {
-                load.push(input.active_requests(row).ok_or_else(|| {
-                    WorkerSelectionPolicyError::failed("active request counts unavailable")
-                })?);
-            }
-            select_row(&self.parameters, cache, load, request.request_blocks())
+            read_active_requests(input, load).ok_or_else(|| {
+                WorkerSelectionPolicyError::failed("active request counts unavailable")
+            })?;
+            ROW_OVERLAP
+                .with_borrow_mut(|row_overlap| {
+                    decide(
+                        &self.parameters,
+                        cache,
+                        load,
+                        request.request_blocks(),
+                        row_overlap,
+                    )
+                })
+                .map(|decision| decision.row)
                 .ok_or_else(|| WorkerSelectionPolicyError::failed("no eligible worker"))
+        })
+    }
+
+    /// The routing-decision trace for this policy: which branch fired, the thresholds in force,
+    /// the two-tier overlap ranking per candidate and the row it treats as the cache oracle.
+    fn explain_pick(
+        &self,
+        request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+        row: usize,
+    ) -> Option<PickExplanation> {
+        let mut load = Vec::new();
+        read_active_requests(input, &mut load)?;
+        let mut row_overlap = Vec::new();
+        let decision = decide(
+            &self.parameters,
+            input.cache()?,
+            &load,
+            request.request_blocks(),
+            &mut row_overlap,
+        )?;
+        // `pick` and `explain_pick` see the same input, so the branch must agree with the row
+        // that was actually chosen. If it does not, say so rather than report a fiction.
+        let reason = if decision.row == row {
+            decision.reason.to_string()
+        } else {
+            format!("{}_row_mismatch", decision.reason)
+        };
+        // On a tie for the most overlap, name the chosen row as the oracle so the trace does
+        // not report a passed-over worker that held no more cache than the one picked.
+        let max_overlap_row = if row_overlap.get(row) == Some(&decision.max_overlap) {
+            row
+        } else {
+            decision.max_overlap_row
+        };
+        Some(PickExplanation {
+            policy: POLICY_TYPE.to_string(),
+            reason,
+            max_overlap_row: Some(max_overlap_row),
+            row_overlap,
+            parameters: vec![
+                ("cache_threshold".into(), self.parameters.cache_threshold),
+                ("cache_threshold_inclusive".into(), 0.0),
+                (
+                    "balance_abs_threshold".into(),
+                    self.parameters.balance_abs_threshold as f64,
+                ),
+                (
+                    "balance_rel_threshold".into(),
+                    self.parameters.balance_rel_threshold,
+                ),
+                (
+                    "host_cache_weight".into(),
+                    self.parameters.host_cache_weight,
+                ),
+                ("cache_ratio".into(), decision.cache_ratio),
+                ("max_effective_overlap_blocks".into(), decision.max_overlap),
+                ("min_active_requests".into(), decision.min_load as f64),
+                ("max_active_requests".into(), decision.max_load as f64),
+            ],
         })
     }
 }

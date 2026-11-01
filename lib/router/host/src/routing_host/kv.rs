@@ -7,7 +7,7 @@ use crate::{
     routing_host::{kv_selection::SelectionOutcome, request_guard::RouteObservation},
 };
 use dynamo_frontend_protocols::request_state::tracker::{
-    RoutingDecisionCandidate, RoutingDecisionTrace,
+    RoutingDecisionCandidate, RoutingDecisionParameter, RoutingDecisionTrace,
 };
 
 fn request_trace_routing_decision(
@@ -35,6 +35,14 @@ fn request_trace_routing_decision(
         shared_cache_multiplier: trace.shared_cache_multiplier,
         decode_active_request_weight: trace.decode_active_request_weight,
         router_temperature: trace.router_temperature,
+        policy_parameters: trace
+            .policy_parameters
+            .into_iter()
+            .map(|parameter| RoutingDecisionParameter {
+                name: parameter.name,
+                value: parameter.value,
+            })
+            .collect(),
         candidates: trace
             .candidates
             .into_iter()

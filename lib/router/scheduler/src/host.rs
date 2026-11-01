@@ -15,7 +15,7 @@ pub use crate::overlap_summary::MooncakeOverlapSummary;
 pub use crate::prefill_load::PrefillLoadEstimator;
 pub use crate::protocols::{
     PotentialLoad, RouterEventSink, RoutingConstraints, RoutingDecisionCandidate,
-    RoutingDecisionTrace, WorkerConfigLike, WorkerSelectionResult,
+    RoutingDecisionParameter, RoutingDecisionTrace, WorkerConfigLike, WorkerSelectionResult,
 };
 pub use crate::queue::{ClassQueueStats, RuntimePolicyControl, classify_inputs, dispatch_head_of};
 pub use crate::replication::{

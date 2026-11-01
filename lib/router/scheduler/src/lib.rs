@@ -63,7 +63,8 @@ pub use prefill_load::{
 };
 pub use protocols::{
     PotentialLoad, RouterEventSink, RoutingConstraints, RoutingDecisionCandidate,
-    RoutingDecisionTrace, SelectionLogFields, WorkerConfigLike, WorkerSelectionResult,
+    RoutingDecisionParameter, RoutingDecisionTrace, SelectionLogFields, WorkerConfigLike,
+    WorkerSelectionResult,
 };
 pub use queue::{
     BookingHandle, ClassQueueStats, RequestLifecycleLease, RuntimePolicyControl,
