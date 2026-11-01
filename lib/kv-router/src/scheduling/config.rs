@@ -193,6 +193,8 @@ fn log_env_config(config: &KvRouterConfig) {
         router_tracking_hash = %config.router_tracking_hash,
         router_tracking_key_id = ?config.router_tracking_key_id,
         router_queue_threshold = ?config.router_queue_threshold,
+        router_max_pending_per_worker = ?config.router_max_pending_per_worker,
+        router_max_queue_wait_ms = ?config.router_max_queue_wait_ms,
         router_policy_config = ?config.router_policy_config,
         router_prefill_policy = ?config.router_prefill_policy,
         router_decode_policy = ?config.router_decode_policy,
@@ -334,6 +336,12 @@ fn kv_router_config_from_lookup(
     }
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_QUEUE_THRESHOLD") {
         config.router_queue_threshold = Some(value);
+    }
+    if let Some(value) = parse_usize(&get_env, "DYN_ROUTER_MAX_PENDING_PER_WORKER") {
+        config.router_max_pending_per_worker = Some(value);
+    }
+    if let Some(value) = get_env("DYN_ROUTER_MAX_QUEUE_WAIT_MS").and_then(|v| v.parse().ok()) {
+        config.router_max_queue_wait_ms = Some(value);
     }
     if let Some(value) = get_env("DYN_ROUTER_POLICY_CONFIG") {
         config.router_policy_config = Some(value);
@@ -723,6 +731,8 @@ struct KvRouterConfigSerde {
     _legacy_router_reset_states: bool,
     router_ttl_secs: f64,
     router_queue_threshold: Option<f64>,
+    router_max_pending_per_worker: Option<usize>,
+    router_max_queue_wait_ms: Option<u64>,
     router_policy_config: Option<String>,
     router_event_threads: u32,
     skip_initial_worker_wait: bool,
@@ -769,6 +779,8 @@ impl Default for KvRouterConfigSerde {
             _legacy_router_reset_states: false,
             router_ttl_secs: config.router_ttl_secs,
             router_queue_threshold: config.router_queue_threshold,
+            router_max_pending_per_worker: config.router_max_pending_per_worker,
+            router_max_queue_wait_ms: config.router_max_queue_wait_ms,
             router_policy_config: config.router_policy_config,
             router_event_threads: config.router_event_threads,
             skip_initial_worker_wait: config.skip_initial_worker_wait,
@@ -877,6 +889,15 @@ pub struct KvRouterConfig {
     /// If None, queueing is disabled and all requests go directly to ready.
     /// Disabled by default. Must be >= 0. Use 0.0 for maximum queueing sensitivity.
     pub router_queue_threshold: Option<f64>,
+
+    /// Per-worker queue cap applied to any queueing policy class without its own limits.
+    /// Effective cap is this value times live workers; `0` makes queueing classes fail fast.
+    #[serde(default, skip_serializing_if = "is_default_max_pending_per_worker")]
+    pub router_max_pending_per_worker: Option<usize>,
+
+    /// Longest a request may wait in the router queue before the overload error.
+    #[serde(default, skip_serializing_if = "is_default_max_queue_wait_ms")]
+    pub router_max_queue_wait_ms: Option<u64>,
 
     /// Optional startup-only YAML configuration for policy-class queues and custom worker selection.
     pub router_policy_config: Option<String>,
@@ -988,6 +1009,18 @@ fn default_conditional_disagg_eff_isl_ratio_threshold() -> f64 {
     crate::conditional_disagg::DEFAULT_CONDITIONAL_DISAGG_EFF_ISL_RATIO_THRESHOLD
 }
 
+pub const DEFAULT_ROUTER_MAX_PENDING_PER_WORKER: usize = 8;
+pub const DEFAULT_ROUTER_MAX_QUEUE_WAIT_MS: u64 = 30_000;
+
+// Defaults are not serialized so older readers with deny_unknown_fields keep parsing.
+fn is_default_max_pending_per_worker(value: &Option<usize>) -> bool {
+    *value == Some(DEFAULT_ROUTER_MAX_PENDING_PER_WORKER)
+}
+
+fn is_default_max_queue_wait_ms(value: &Option<u64>) -> bool {
+    *value == Some(DEFAULT_ROUTER_MAX_QUEUE_WAIT_MS)
+}
+
 fn is_default_conditional_disagg_eff_isl_threshold(value: &usize) -> bool {
     *value == default_conditional_disagg_eff_isl_threshold()
 }
@@ -1019,6 +1052,8 @@ impl Default for KvRouterConfig {
             router_ttl_secs: 120.0,
             router_approximate_cache_policy: ApproximateCachePolicyKind::default(),
             router_queue_threshold: None,
+            router_max_pending_per_worker: Some(DEFAULT_ROUTER_MAX_PENDING_PER_WORKER),
+            router_max_queue_wait_ms: Some(DEFAULT_ROUTER_MAX_QUEUE_WAIT_MS),
             router_policy_config: None,
             router_prefill_policy: None,
             router_decode_policy: None,
@@ -1084,6 +1119,8 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             router_ttl_secs: compat.router_ttl_secs,
             router_approximate_cache_policy: ApproximateCachePolicyKind::default(),
             router_queue_threshold: compat.router_queue_threshold,
+            router_max_pending_per_worker: compat.router_max_pending_per_worker,
+            router_max_queue_wait_ms: compat.router_max_queue_wait_ms,
             router_policy_config: compat.router_policy_config,
             router_prefill_policy: None,
             router_decode_policy: None,
@@ -1230,16 +1267,20 @@ impl KvRouterConfig {
         model_name: Option<&str>,
     ) -> Result<super::policy_config::PolicyProfile, super::policy_config::RouterPolicyConfigError>
     {
-        let Some(policy_config) = self.loaded_policy_config()? else {
-            return Ok(super::policy_config::PolicyProfile::synthetic(
+        let profile = match self.loaded_policy_config()? {
+            Some(policy_config) => policy_config.resolve_profile(
+                model_name,
                 self.router_queue_threshold,
                 self.router_queue_policy,
-            ));
+            ),
+            None => super::policy_config::PolicyProfile::synthetic(
+                self.router_queue_threshold,
+                self.router_queue_policy,
+            ),
         };
-        Ok(policy_config.resolve_profile(
-            model_name,
-            self.router_queue_threshold,
-            self.router_queue_policy,
+        Ok(profile.with_default_queue_bounds(
+            self.router_max_pending_per_worker,
+            self.router_max_queue_wait_ms.map(Duration::from_millis),
         ))
     }
 
@@ -1465,6 +1506,9 @@ impl KvRouterConfig {
         validate_duration_secs("router_ttl_secs", self.router_ttl_secs)?;
         if let Some(value) = self.router_queue_threshold {
             validate_min("router_queue_threshold", value, 0.0)?;
+        }
+        if self.router_max_queue_wait_ms == Some(0) {
+            return Err("router_max_queue_wait_ms must be at least 1".to_string());
         }
         if self.router_event_threads == 0 {
             return Err("router_event_threads must be at least 1".to_string());
@@ -1864,6 +1908,65 @@ mod tests {
         let predicted = config_from_values(&[("DYN_ROUTER_PREDICTED_TTL_SECS", "60")]);
         assert_eq!(predicted.router_predicted_ttl_secs, Some(60.0));
         assert!(predicted.validate_config().is_ok());
+    }
+
+    #[test]
+    fn queue_bounds_default_on_and_leave_unqueued_profile_unchanged() {
+        // Flags unset: no queueing class, so no bound is attached and behavior is unchanged.
+        let profile = KvRouterConfig::default().policy_profile(None).unwrap();
+        let class = profile.default_class();
+        assert!(!class.queueing_enabled());
+        assert_eq!(class.request_queue_limit_per_worker, None);
+        assert_eq!(class.max_queue_wait, None);
+
+        // Threshold alone must not create an unbounded queue.
+        let config = KvRouterConfig {
+            router_queue_threshold: Some(1.0),
+            ..Default::default()
+        };
+        let class = config.policy_profile(None).unwrap().default_class().clone();
+        assert_eq!(
+            class.request_queue_limit_per_worker,
+            Some(DEFAULT_ROUTER_MAX_PENDING_PER_WORKER)
+        );
+        assert_eq!(
+            class.max_queue_wait,
+            Some(Duration::from_millis(DEFAULT_ROUTER_MAX_QUEUE_WAIT_MS))
+        );
+
+        let config = config_from_values(&[
+            ("DYN_ROUTER_QUEUE_THRESHOLD", "49"),
+            ("DYN_ROUTER_MAX_PENDING_PER_WORKER", "3"),
+            ("DYN_ROUTER_MAX_QUEUE_WAIT_MS", "120000"),
+        ]);
+        assert_eq!(config.router_max_pending_per_worker, Some(3));
+        assert_eq!(config.router_max_queue_wait_ms, Some(120_000));
+        let class = config.policy_profile(None).unwrap().default_class().clone();
+        assert_eq!(class.request_queue_limit_per_worker, Some(3));
+        assert_eq!(class.max_queue_wait, Some(Duration::from_secs(120)));
+
+        let zero_wait = KvRouterConfig {
+            router_max_queue_wait_ms: Some(0),
+            ..Default::default()
+        };
+        assert!(zero_wait.validate().is_err());
+    }
+
+    #[test]
+    fn queue_bounds_serde_round_trip_skips_defaults() {
+        let default_json = serde_json::to_value(KvRouterConfig::default()).unwrap();
+        assert!(default_json.get("router_max_pending_per_worker").is_none());
+        assert!(default_json.get("router_max_queue_wait_ms").is_none());
+
+        let config = KvRouterConfig {
+            router_max_pending_per_worker: Some(2),
+            router_max_queue_wait_ms: Some(1_000),
+            ..Default::default()
+        };
+        let parsed: KvRouterConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(parsed.router_max_pending_per_worker, Some(2));
+        assert_eq!(parsed.router_max_queue_wait_ms, Some(1_000));
     }
 
     #[test]

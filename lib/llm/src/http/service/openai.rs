@@ -7809,6 +7809,34 @@ mod tests {
     }
 
     #[test]
+    fn queue_wait_timeout_maps_to_overload_status() {
+        use dynamo_kv_router::scheduling::{QueueLimitKind, QueueRejection};
+
+        // Routed through the same path as cap rejections, so DYN_HTTP_OVERLOAD_STATUS_CODE applies.
+        let rejection = QueueRejection {
+            policy_class: "default".to_string(),
+            limit_kind: QueueLimitKind::MaxWaitMs,
+            current: 120_034,
+            limit: 120_000,
+        };
+        let err = anyhow::Error::new(rejection);
+        assert!(!super::super::metrics::request_was_cancelled(err.as_ref()));
+        let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
+
+        assert_eq!(response.0, super::super::error::overload_status_code());
+        assert_eq!(response.1.error_type, "Overloaded");
+        assert_eq!(
+            response.1.details.as_deref(),
+            Some(&serde_json::json!({
+                "policy_class": "default",
+                "limit_kind": "max_wait_ms",
+                "current": 120_034,
+                "limit": 120_000,
+            }))
+        );
+    }
+
+    #[test]
     fn test_nested_invalid_argument_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 

@@ -1857,6 +1857,8 @@ class KvRouterConfig:
         router_ttl_secs: float = 120.0,
         router_approximate_cache_policy: Literal["ttl", "lru"] = "ttl",
         router_queue_threshold: Optional[float] = None,
+        router_max_pending_per_worker: Optional[int] = None,
+        router_max_queue_wait_ms: Optional[int] = None,
         router_event_threads: int = 4,
         router_queue_policy: str = "fcfs",
         use_remote_indexer: bool = False,
@@ -1920,6 +1922,10 @@ class KvRouterConfig:
                 Requests are queued if all workers exceed this fraction of max_num_batched_tokens.
                 Enables priority scheduling via request priority hints.
                 Set a numeric value to enable queueing.
+            router_max_pending_per_worker: Router-queue cap per live worker for queueing
+                classes without their own limit (default when None: 8). 0 rejects instead.
+            router_max_queue_wait_ms: Longest queue wait before the overload error
+                (default when None: 30000; must be >= 1).
             router_policy_config: Startup-only policy-family and cache-bucket queue
                 YAML path. When omitted, router_queue_threshold and
                 router_queue_policy define one synthetic policy class.

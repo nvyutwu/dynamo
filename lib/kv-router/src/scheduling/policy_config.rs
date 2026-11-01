@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -46,6 +47,7 @@ pub struct PolicyClassConfig {
     pub request_queue_limit_per_worker: Option<usize>,
     pub raw_isl_token_queue_limit_per_worker: Option<usize>,
     pub cached_token_queue_limit_per_worker: Option<usize>,
+    pub max_queue_wait: Option<Duration>,
 }
 
 impl PolicyClassConfig {
@@ -60,6 +62,12 @@ impl PolicyClassConfig {
         self.request_queue_limit_per_worker == Some(0)
             || self.raw_isl_token_queue_limit_per_worker == Some(0)
             || self.cached_token_queue_limit_per_worker == Some(0)
+    }
+
+    fn has_queue_limit(&self) -> bool {
+        self.request_queue_limit_per_worker.is_some()
+            || self.raw_isl_token_queue_limit_per_worker.is_some()
+            || self.cached_token_queue_limit_per_worker.is_some()
     }
 
     pub fn worker_is_busy(&self, active_tokens: usize, max_batched_tokens: u64) -> bool {
@@ -151,6 +159,7 @@ impl PolicyProfile {
             request_queue_limit_per_worker: None,
             raw_isl_token_queue_limit_per_worker: None,
             cached_token_queue_limit_per_worker: None,
+            max_queue_wait: None,
         };
         Self {
             classes: vec![class],
@@ -202,6 +211,24 @@ impl PolicyProfile {
                 classifier.strict_class_index(requested, uncached_tokens)
             }
         }
+    }
+
+    /// Bounds every queueing class that leaves the bound unset, so no setting
+    /// yields an unbounded router queue. Explicit YAML limits win.
+    pub fn with_default_queue_bounds(
+        mut self,
+        max_pending_per_worker: Option<usize>,
+        max_queue_wait: Option<Duration>,
+    ) -> Self {
+        for class in self.classes.iter_mut().filter(|c| c.queueing_enabled()) {
+            if !class.has_queue_limit() {
+                class.request_queue_limit_per_worker = max_pending_per_worker;
+            }
+            if class.max_queue_wait.is_none() {
+                class.max_queue_wait = max_queue_wait;
+            }
+        }
+        self
     }
 }
 
@@ -436,6 +463,8 @@ struct RawPolicyClassConfig {
     request_queue_limit_per_worker: Option<usize>,
     raw_isl_token_queue_limit_per_worker: Option<usize>,
     cached_token_queue_limit_per_worker: Option<usize>,
+    #[serde(default)]
+    max_queue_wait_ms: Option<u64>,
 }
 
 fn resolve_profile(
@@ -590,6 +619,12 @@ fn resolve_policy_class(
             raw.name
         )));
     }
+    if raw.max_queue_wait_ms == Some(0) {
+        return Err(RouterPolicyConfigError::Validation(format!(
+            "{location} policy class {:?} max_queue_wait_ms must be greater than zero",
+            raw.name
+        )));
+    }
 
     let binding = match (raw.policy_family.as_deref(), raw.cache_bucket.as_deref()) {
         (None, None) => ClassBinding::Explicit,
@@ -624,6 +659,7 @@ fn resolve_policy_class(
             request_queue_limit_per_worker: raw.request_queue_limit_per_worker,
             raw_isl_token_queue_limit_per_worker: raw.raw_isl_token_queue_limit_per_worker,
             cached_token_queue_limit_per_worker: raw.cached_token_queue_limit_per_worker,
+            max_queue_wait: raw.max_queue_wait_ms.map(Duration::from_millis),
         },
         binding,
     })
