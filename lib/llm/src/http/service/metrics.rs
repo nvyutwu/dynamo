@@ -745,9 +745,41 @@ pub struct InflightGuard {
     request_type: RequestType,
     status: Status,
     error_type: ErrorType,
+    /// Client-facing reason for a client-side rejection (validation, not found,
+    /// not implemented), logged on the `request completed` error line so a 400
+    /// can be attributed to its rule from logs alone. Sanitized and bounded.
+    error_message: Option<String>,
     timer: Instant,
     request_id: String,
     span: tracing::Span,
+}
+
+/// Longest client-side error message kept for the `request completed` log.
+const MAX_LOGGED_ERROR_MESSAGE_CHARS: usize = 300;
+
+/// Make a client-facing error message safe for a single structured log field:
+/// control characters become spaces and the text is capped at
+/// `MAX_LOGGED_ERROR_MESSAGE_CHARS` characters (on a char boundary).
+fn loggable_error_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len().min(MAX_LOGGED_ERROR_MESSAGE_CHARS + 3));
+    for (index, ch) in message.trim().chars().enumerate() {
+        if index == MAX_LOGGED_ERROR_MESSAGE_CHARS {
+            out.push_str("...");
+            break;
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+
+/// Error types whose client-facing message names the rejected rule. Server-side
+/// failures keep the generic detail only: their messages can carry engine or
+/// backend internals.
+fn logs_client_error_message(error_type: &ErrorType) -> bool {
+    matches!(
+        error_type,
+        ErrorType::Validation | ErrorType::NotFound | ErrorType::NotImplemented
+    )
 }
 
 // Shared by the guard, tokenization, and response collector. The metric handles
@@ -2155,6 +2187,7 @@ impl InflightGuard {
             request_type,
             status: Status::Error,
             error_type: ErrorType::Internal,
+            error_message: None,
             timer,
             request_id,
             span: tracing::Span::current(),
@@ -2196,11 +2229,28 @@ impl InflightGuard {
     pub(crate) fn mark_ok(&mut self) {
         self.status = Status::Success;
         self.error_type = ErrorType::None;
+        self.error_message = None;
     }
 
     pub(crate) fn mark_error(&mut self, error_type: ErrorType) {
         self.status = Status::Error;
         self.error_type = error_type;
+        self.error_message = None;
+    }
+
+    /// Mark the request failed and keep the client-facing message for the
+    /// `request completed` log when it names a client-side rejection rule.
+    pub(crate) fn mark_error_with_message(&mut self, error_type: ErrorType, message: &str) {
+        let keep = logs_client_error_message(&error_type) && !message.trim().is_empty();
+        self.mark_error(error_type);
+        if keep {
+            self.error_message = Some(loggable_error_message(message));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
     }
 
     fn request_completion(&self) -> RequestCompletion {
@@ -2247,17 +2297,32 @@ impl Drop for InflightGuard {
                     // without a panic in a `Drop` impl.
                     ErrorType::None | ErrorType::Cancelled => "unknown error",
                 };
-                tracing::error!(
-                    request_id = %self.request_id,
-                    model = %self.model,
-                    endpoint = %self.endpoint,
-                    request_type = %self.request_type,
-                    status = %status_str,
-                    error_type = %self.error_type,
-                    error_detail = %detail,
-                    elapsed_ms = %elapsed_ms,
-                    "request completed"
-                );
+                if let Some(error_message) = self.error_message.as_deref() {
+                    tracing::error!(
+                        request_id = %self.request_id,
+                        model = %self.model,
+                        endpoint = %self.endpoint,
+                        request_type = %self.request_type,
+                        status = %status_str,
+                        error_type = %self.error_type,
+                        error_detail = %detail,
+                        error_message = %error_message,
+                        elapsed_ms = %elapsed_ms,
+                        "request completed"
+                    );
+                } else {
+                    tracing::error!(
+                        request_id = %self.request_id,
+                        model = %self.model,
+                        endpoint = %self.endpoint,
+                        request_type = %self.request_type,
+                        status = %status_str,
+                        error_type = %self.error_type,
+                        error_detail = %detail,
+                        elapsed_ms = %elapsed_ms,
+                        "request completed"
+                    );
+                }
             }
             RequestCompletion::Cancelled => {
                 tracing::info!(
@@ -4961,6 +5026,70 @@ mod tests {
             ])
             .get();
         assert_eq!(counter_value, 1);
+    }
+
+    #[test]
+    fn test_inflight_guard_keeps_client_rejection_message_for_logs() {
+        let metrics = Arc::new(Metrics::new());
+        let registry = prometheus::Registry::new();
+        metrics.register(&registry).unwrap();
+        let model = "test-model";
+
+        {
+            let mut guard =
+                metrics
+                    .clone()
+                    .create_inflight_guard(model, Endpoint::ChatCompletions, true, "");
+            guard.mark_error_with_message(
+                ErrorType::Validation,
+                "Validation: `logprobs` is not supported for this model\nsecond line",
+            );
+            assert_eq!(
+                guard.error_message(),
+                Some("Validation: `logprobs` is not supported for this model second line")
+            );
+        }
+
+        // The counter labels are unchanged: the message is a log field only.
+        let counter_value = metrics
+            .request_counter
+            .with_label_values(&[
+                model,
+                Endpoint::ChatCompletions.as_str(),
+                RequestType::Stream.as_str(),
+                Status::Error.as_str(),
+                ErrorType::Validation.as_str(),
+            ])
+            .get();
+        assert_eq!(counter_value, 1);
+    }
+
+    #[test]
+    fn test_inflight_guard_drops_message_for_server_errors_and_later_marks() {
+        let metrics = Arc::new(Metrics::new());
+        let mut guard =
+            metrics
+                .clone()
+                .create_inflight_guard("m", Endpoint::ChatCompletions, false, "");
+        guard.mark_error_with_message(ErrorType::Internal, "engine detail");
+        assert_eq!(guard.error_message(), None);
+
+        guard.mark_error_with_message(ErrorType::Validation, "Validation: bad");
+        assert_eq!(guard.error_message(), Some("Validation: bad"));
+        guard.mark_error(ErrorType::Cancelled);
+        assert_eq!(guard.error_message(), None);
+
+        guard.mark_error_with_message(ErrorType::NotFound, "   ");
+        assert_eq!(guard.error_message(), None);
+    }
+
+    #[test]
+    fn test_loggable_error_message_is_bounded_on_char_boundary() {
+        let long = "é".repeat(MAX_LOGGED_ERROR_MESSAGE_CHARS + 50);
+        let logged = loggable_error_message(&long);
+        assert_eq!(logged.chars().count(), MAX_LOGGED_ERROR_MESSAGE_CHARS + 3);
+        assert!(logged.ends_with("..."));
+        assert_eq!(loggable_error_message("  a\tb\r\n "), "a b");
     }
 
     #[test]
