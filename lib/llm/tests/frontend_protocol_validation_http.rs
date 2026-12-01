@@ -1136,6 +1136,86 @@ async fn completion_endpoints_reject_invalid_logit_bias_keys() {
 
 // `reqwest::send` completes when response headers arrive. A 400 for `stream: true`
 // proves converted-request validation ran before the HTTP 200 SSE response was committed.
+/// Collects formatted log output from the test thread's subscriber.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn validation_rejection_reason_is_logged_on_request_completed() {
+    // The service runs on this current-thread runtime, so a thread-default JSON
+    // subscriber sees the frontend's own `request completed` line.
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(logs.clone())
+        .finish();
+    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start(Vec::new()).await;
+        let response = post_json(
+            &svc,
+            "/v1/chat/completions",
+            json!({
+                "model": MODEL,
+                "stream": true,
+                "temperature": 3.0,
+                "messages": [{"role": "user", "content": "ping"}]
+            }),
+        )
+        .await;
+        assert_openai_error(response, ExpectedError::Validation, "temperature must be").await;
+        assert_error_metrics(
+            &svc,
+            &Endpoint::ChatCompletions,
+            &RequestType::Stream,
+            &[(ErrorType::Validation, 1), (ErrorType::Internal, 0)],
+        );
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let line = text
+        .lines()
+        .find(|line| {
+            line.contains("request completed") && line.contains("\"error_type\":\"validation\"")
+        })
+        .unwrap_or_else(|| panic!("no validation `request completed` line in:\n{text}"));
+    let fields = &serde_json::from_str::<Value>(line).unwrap()["fields"];
+    // The generic detail stays for existing queries; the reason is a new field.
+    assert_eq!(fields["error_detail"], "invalid request parameters", "{line}");
+    let message = fields["error_message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no error_message field: {line}"));
+    assert!(
+        message.contains("Temperature must be between 0 and 2, got 3"),
+        "{message}"
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn converted_validation_errors_are_returned_before_streaming_headers() {
