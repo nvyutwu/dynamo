@@ -371,6 +371,7 @@ pub struct SimpleWorkerConfig {
     pub data_parallel_start_rank: u32,
     pub data_parallel_size: u32,
     pub max_num_batched_tokens: Option<u64>,
+    pub max_num_seqs: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     pub taints: HashSet<String>,
 }
@@ -381,6 +382,7 @@ impl Default for SimpleWorkerConfig {
             data_parallel_start_rank: 0,
             data_parallel_size: 1,
             max_num_batched_tokens: None,
+            max_num_seqs: None,
             total_kv_blocks: None,
             taints: HashSet::new(),
         }
@@ -398,6 +400,10 @@ impl WorkerConfigLike for SimpleWorkerConfig {
 
     fn max_num_batched_tokens(&self) -> Option<u64> {
         self.max_num_batched_tokens
+    }
+
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
     }
 
     fn total_kv_blocks(&self) -> Option<u64> {

@@ -300,6 +300,12 @@ pub trait WorkerConfigLike {
     fn data_parallel_start_rank(&self) -> u32;
     fn data_parallel_size(&self) -> u32;
     fn max_num_batched_tokens(&self) -> Option<u64>;
+    /// Engine `max_num_seqs` (concurrent sequence slots per DP rank), if the worker reports it.
+    /// The bounded router queue treats a rank as busy once router-tracked active requests
+    /// reach it. `None` disables that slot check.
+    fn max_num_seqs(&self) -> Option<u64> {
+        None
+    }
     fn total_kv_blocks(&self) -> Option<u64>;
 
     /// TRANSFER capability and source metadata for a specific global DP rank.

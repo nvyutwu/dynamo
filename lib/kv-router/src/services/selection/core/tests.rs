@@ -127,6 +127,7 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         data_parallel_start_rank: None,
         data_parallel_size: None,
         max_num_batched_tokens: Some(1024),
+        max_num_seqs: None,
         total_kv_blocks: None,
         stable_routing_id: None,
         is_eagle: None,
@@ -3505,6 +3506,7 @@ fn hint_config(worker_type: &str, endpoints: &[(u32, &str)]) -> SelectionWorkerC
         data_parallel_start_rank: 0,
         data_parallel_size: endpoints.len().max(1) as u32,
         max_num_batched_tokens: None,
+        max_num_seqs: None,
         total_kv_blocks: None,
         stable_routing_id: None,
         is_eagle: None,
@@ -4003,4 +4005,29 @@ async fn overflowing_worker_dp_range_patch_preserves_live_worker() {
     })
     .await
     .expect("invalid worker patch deadline");
+}
+
+#[test]
+fn worker_max_num_seqs_reaches_scheduler_config() {
+    use super::super::types::{WorkerCatalogRecord, WorkerPatchRequest};
+    use crate::protocols::WorkerConfigLike;
+
+    // The bounded router queue's slot check reads max_num_seqs from the
+    // scheduler config built out of the catalog record.
+    let mut request = worker(7);
+    request.max_num_seqs = Some(32);
+    let mut record = WorkerCatalogRecord::new(request);
+    let config = record.scheduler_config().expect("endpoint is set");
+    assert_eq!(config.max_num_seqs(), Some(32));
+
+    let patch: WorkerPatchRequest =
+        serde_json::from_value(serde_json::json!({ "max_num_seqs": 48 })).expect("patch");
+    record.apply_patch(patch);
+    assert_eq!(record.scheduler_config().unwrap().max_num_seqs(), Some(48));
+
+    // Absent on the wire: old workers and old routers keep working.
+    let old: WorkerPatchRequest =
+        serde_json::from_value(serde_json::json!({})).expect("empty patch");
+    record.apply_patch(old);
+    assert_eq!(record.scheduler_config().unwrap().max_num_seqs(), Some(48));
 }
