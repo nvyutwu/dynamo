@@ -236,6 +236,9 @@ fn default_key() -> RoutingPartitionId {
 fn saturated_core() -> Arc<SelectionCore> {
     let mut config = test_config(false);
     config.router_queue_threshold = Some(0.0);
+    // The bounded queue defaults a 30 s max wait for queueing classes; these fixtures park
+    // requests across paused-time advances, so keep the wait out of their way.
+    config.router_max_queue_wait_ms = Some(3_600_000);
     Arc::new(local_core(config))
 }
 
