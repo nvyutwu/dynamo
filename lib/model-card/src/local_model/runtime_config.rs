@@ -676,6 +676,10 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
         self.max_num_batched_tokens
     }
 
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
+    }
+
     fn total_kv_blocks(&self) -> Option<u64> {
         self.total_kv_blocks
     }

@@ -659,6 +659,8 @@ pub(crate) fn worker_request_from_runtime_config(
                 .max_num_batched_tokens
                 .unwrap_or(DEFAULT_MAX_BATCHED_TOKENS),
         ),
+        // Feeds the bounded router queue's slot check (active requests >= max_num_seqs).
+        max_num_seqs: config.max_num_seqs,
         total_kv_blocks: config.total_kv_blocks,
         cache_owner_capacity_blocks: config.cache_owner_capacity_blocks,
         stable_routing_id: config.stable_routing_id.clone(),

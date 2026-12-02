@@ -48,6 +48,8 @@ pub struct SelectionWorkerConfig {
     pub data_parallel_start_rank: u32,
     pub data_parallel_size: u32,
     pub max_num_batched_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_num_seqs: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     /// Host-pinned capacity, in KV blocks, of each rank's attached cache owner (KVCR instance).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,6 +91,10 @@ impl WorkerConfigLike for SelectionWorkerConfig {
 
     fn max_num_batched_tokens(&self) -> Option<u64> {
         self.max_num_batched_tokens
+    }
+
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
     }
 
     fn total_kv_blocks(&self) -> Option<u64> {
@@ -158,6 +164,8 @@ pub struct WorkerCatalogRecord {
     pub data_parallel_start_rank: Option<u32>,
     pub data_parallel_size: Option<u32>,
     pub max_num_batched_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_num_seqs: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_owner_capacity_blocks: Option<u64>,
@@ -203,6 +211,7 @@ impl WorkerCatalogRecord {
             data_parallel_start_rank: req.data_parallel_start_rank,
             data_parallel_size: req.data_parallel_size,
             max_num_batched_tokens: req.max_num_batched_tokens,
+            max_num_seqs: req.max_num_seqs,
             total_kv_blocks: req.total_kv_blocks,
             cache_owner_capacity_blocks: req.cache_owner_capacity_blocks,
             stable_routing_id: req.stable_routing_id,
@@ -245,6 +254,7 @@ impl WorkerCatalogRecord {
             data_parallel_start_rank: self.dp_start(),
             data_parallel_size: self.dp_size(),
             max_num_batched_tokens: self.max_num_batched_tokens,
+            max_num_seqs: self.max_num_seqs,
             total_kv_blocks: self.total_kv_blocks,
             cache_owner_capacity_blocks: self.cache_owner_capacity_blocks,
             stable_routing_id: self.stable_routing_id.clone(),
@@ -308,6 +318,7 @@ impl Default for WorkerRequest {
             data_parallel_start_rank: None,
             data_parallel_size: None,
             max_num_batched_tokens: None,
+            max_num_seqs: None,
             total_kv_blocks: None,
             cache_owner_capacity_blocks: None,
             stable_routing_id: None,
@@ -342,6 +353,8 @@ pub struct WorkerRequest {
     pub data_parallel_start_rank: Option<u32>,
     pub data_parallel_size: Option<u32>,
     pub max_num_batched_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_num_seqs: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     /// Host-pinned capacity, in KV blocks, of each rank's attached cache owner (KVCR instance).
     pub cache_owner_capacity_blocks: Option<u64>,
@@ -384,6 +397,8 @@ pub struct WorkerPatchRequest {
     pub data_parallel_start_rank: Option<u32>,
     pub data_parallel_size: Option<u32>,
     pub max_num_batched_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_num_seqs: Option<u64>,
     pub total_kv_blocks: Option<u64>,
     pub stable_routing_id: Option<String>,
     #[serde(alias = "is_eagle")]
@@ -433,6 +448,9 @@ impl WorkerCatalogRecord {
         }
         if patch.max_num_batched_tokens.is_some() {
             self.max_num_batched_tokens = patch.max_num_batched_tokens;
+        }
+        if patch.max_num_seqs.is_some() {
+            self.max_num_seqs = patch.max_num_seqs;
         }
         if patch.total_kv_blocks.is_some() {
             self.total_kv_blocks = patch.total_kv_blocks;
