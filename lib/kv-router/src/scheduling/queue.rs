@@ -2001,6 +2001,8 @@ impl<
         }
     }
 
+    // Advisory query path: it books nothing, so it does not apply the bounded queue's busy
+    // definition (overloaded / max_num_seqs / prefill threshold) and never parks a request.
     fn select_without_admission_inner(
         &mut self,
         request: SchedulingRequest,
