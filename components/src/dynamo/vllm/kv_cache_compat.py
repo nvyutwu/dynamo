@@ -170,13 +170,43 @@ def manager_mamba_cache_mode(manager: Any) -> str | None:
     mode = getattr(manager, "mamba_cache_mode", None)
     if mode is not None:
         return mode
-    params = getattr(getattr(manager, "manager_config", None), "params", None)
-    if hasattr(params, "enable_prefix_caching") and (
-        hasattr(params, "num_prefill_checkpoint_blocks")
-        or hasattr(params, "num_speculative_blocks")
+    config = getattr(manager, "manager_config", None)
+    params = getattr(config, "params", None)
+    if _is_mamba_manager_cls(getattr(config, "manager_cls", None)) and hasattr(
+        params, "enable_prefix_caching"
     ):
         return "align" if params.enable_prefix_caching else "none"
     return None
+
+
+def _is_mamba_manager_cls(manager_cls: Any) -> bool:
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    return isinstance(manager_cls, type) and issubclass(manager_cls, MambaManager)
+
+
+def manager_mamba_decode_hold_blocks(
+    manager: Any, cache_config: Any, parallel_config: Any
+) -> int:
+    """Extra state block vLLM #70838 holds per decoding request (0 or 1).
+
+    With sparse retention (`prefix_cache_retention_interval` set) a finished
+    request keeps its latest decode state on the common block grid. When that
+    grid is coarser than the Mamba block (DCP > 1, or a Mamba block below the
+    attention block), the held state lags the running one and needs a third
+    block. Mirrors `MambaManager.max_allocated_blocks_per_request` on such vLLM;
+    0 on vLLM without #70838 (no `_decode_resume_blocks`).
+    """
+    if not hasattr(manager, "_decode_resume_blocks"):
+        return 0
+    if getattr(cache_config, "prefix_cache_retention_interval", None) is None:
+        return 0
+    dcp = getattr(parallel_config, "decode_context_parallel_size", 1) or 1
+    block_size = getattr(manager, "block_size", None)
+    attn_block_size = getattr(cache_config, "block_size", None) or block_size
+    if not block_size or not attn_block_size:
+        return 0
+    return int(attn_block_size * dcp > block_size)
 
 
 def manager_num_prefill_checkpoint_blocks(manager: Any) -> int:
@@ -218,7 +248,11 @@ def group_policy_fields(group: Any) -> dict[str, Any]:
     for name in ("sliding_window", "attention_chunk_size", "mamba_cache_mode"):
         if hasattr(params, name):
             out[name] = getattr(params, name)
-    if "mamba_cache_mode" not in out and hasattr(params, "enable_prefix_caching"):
+    if (
+        "mamba_cache_mode" not in out
+        and _is_mamba_manager_cls(getattr(config, "manager_cls", None))
+        and hasattr(params, "enable_prefix_caching")
+    ):
         # vLLM #63830 removed mamba_cache_mode: Mamba prefix caching is "align".
         out["mamba_cache_mode"] = "align" if params.enable_prefix_caching else "none"
     for name in ("block_size", "dcp_sharded"):

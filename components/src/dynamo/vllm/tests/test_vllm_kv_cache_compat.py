@@ -175,24 +175,54 @@ def test_manager_mamba_cache_mode_across_63830():
     legacy = SimpleNamespace(mamba_cache_mode="align")
     after_on = SimpleNamespace(
         manager_config=SimpleNamespace(
+            manager_cls=stm.MambaManager,
             params=SimpleNamespace(
                 enable_prefix_caching=True, num_prefill_checkpoint_blocks=1
-            )
+            ),
         )
     )
     after_off = SimpleNamespace(
         manager_config=SimpleNamespace(
-            params=SimpleNamespace(enable_prefix_caching=False, num_speculative_blocks=0)
+            manager_cls=stm.MambaManager,
+            params=SimpleNamespace(enable_prefix_caching=False, num_speculative_blocks=0),
         )
     )
     attention = SimpleNamespace(
-        manager_config=SimpleNamespace(params=SimpleNamespace(sliding_window=8))
+        manager_config=SimpleNamespace(
+            manager_cls=stm.SlidingWindowManager,
+            params=SimpleNamespace(sliding_window=8, enable_prefix_caching=True),
+        )
     )
     assert compat.manager_mamba_cache_mode(legacy) == "align"
     assert compat.manager_mamba_cache_mode(after_on) == "align"
     assert compat.manager_mamba_cache_mode(after_off) == "none"
     assert compat.manager_mamba_cache_mode(attention) is None
     assert compat.manager_mamba_cache_mode(SimpleNamespace()) is None
+
+
+@pytest.mark.skipif(
+    "enable_prefix_caching"
+    not in getattr(stm.MambaManager.Params, "__dataclass_fields__", {}),
+    reason="vLLM before #63830",
+)
+def test_manager_mamba_cache_mode_real_params():
+    manager = SimpleNamespace(
+        manager_config=stm.MambaManager.config(enable_prefix_caching=True)
+    )
+    assert compat.manager_mamba_cache_mode(manager) == "align"
+
+
+def test_decode_hold_blocks_follow_70838():
+    held = SimpleNamespace(_decode_resume_blocks={}, block_size=2048)
+    cache = SimpleNamespace(prefix_cache_retention_interval=36864, block_size=2048)
+    dcp2 = SimpleNamespace(decode_context_parallel_size=2)
+    dcp1 = SimpleNamespace(decode_context_parallel_size=1)
+    assert compat.manager_mamba_decode_hold_blocks(held, cache, dcp2) == 1
+    assert compat.manager_mamba_decode_hold_blocks(held, cache, dcp1) == 0
+    dense = SimpleNamespace(prefix_cache_retention_interval=None, block_size=2048)
+    assert compat.manager_mamba_decode_hold_blocks(held, dense, dcp2) == 0
+    legacy = SimpleNamespace(block_size=2048)  # vLLM without #70838
+    assert compat.manager_mamba_decode_hold_blocks(legacy, cache, dcp2) == 0
 
 
 def test_scheduler_outputs_build_on_installed_vllm():

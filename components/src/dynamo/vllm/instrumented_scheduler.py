@@ -3872,7 +3872,16 @@ class InstrumentedScheduler(AsyncScheduler):
                 checkpoint_blocks = (
                     kv_cache_compat.manager_num_prefill_checkpoint_blocks(manager)
                 )
-                blocks = 2 + speculative_blocks + checkpoint_blocks
+                blocks = (
+                    2
+                    + kv_cache_compat.manager_mamba_decode_hold_blocks(
+                        manager,
+                        getattr(self, "cache_config", None),
+                        getattr(self, "parallel_config", None),
+                    )
+                    + speculative_blocks
+                    + checkpoint_blocks
+                )
                 if resident_chain and num_tokens < block_size:
                     # A parked kvwarm chain below one cache block has not crossed a
                     # block boundary yet and holds only its live state block; past the
