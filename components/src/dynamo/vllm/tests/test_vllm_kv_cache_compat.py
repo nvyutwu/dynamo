@@ -37,6 +37,14 @@ def _mamba_spec():
     return MambaSpec(block_size=16, shapes=(), dtypes=(), **kwargs)
 
 
+def _mamba_align_params():
+    """Layer params for an aligned Mamba group on the installed vLLM."""
+    fields = getattr(stm.MambaManager.Params, "__dataclass_fields__", {})
+    if "mamba_cache_mode" in fields:
+        return {"mamba_cache_mode": "align"}
+    return {"enable_prefix_caching": True}  # vLLM #63830
+
+
 def _policy_group(manager_cls, specs, **params):
     """A #61452-shaped group (no kv_cache_spec attribute)."""
     return SimpleNamespace(
@@ -149,7 +157,7 @@ def test_real_kv_cache_groups_classify_by_manager_policy():
     state = KVCacheGroup.from_layers(
         {
             "m": stm.MambaManager.layer_config(
-                _mamba_spec(), mamba_cache_mode="align", num_prefill_checkpoint_blocks=1
+                _mamba_spec(), num_prefill_checkpoint_blocks=1, **_mamba_align_params()
             )
         }
     )
@@ -161,6 +169,30 @@ def test_real_kv_cache_groups_classify_by_manager_policy():
     assert compat.group_is_state(state)
     assert compat.group_spec(full) is spec
     assert compat.group_policy_fields(state)["mamba_cache_mode"] == "align"
+
+
+def test_manager_mamba_cache_mode_across_63830():
+    legacy = SimpleNamespace(mamba_cache_mode="align")
+    after_on = SimpleNamespace(
+        manager_config=SimpleNamespace(
+            params=SimpleNamespace(
+                enable_prefix_caching=True, num_prefill_checkpoint_blocks=1
+            )
+        )
+    )
+    after_off = SimpleNamespace(
+        manager_config=SimpleNamespace(
+            params=SimpleNamespace(enable_prefix_caching=False, num_speculative_blocks=0)
+        )
+    )
+    attention = SimpleNamespace(
+        manager_config=SimpleNamespace(params=SimpleNamespace(sliding_window=8))
+    )
+    assert compat.manager_mamba_cache_mode(legacy) == "align"
+    assert compat.manager_mamba_cache_mode(after_on) == "align"
+    assert compat.manager_mamba_cache_mode(after_off) == "none"
+    assert compat.manager_mamba_cache_mode(attention) is None
+    assert compat.manager_mamba_cache_mode(SimpleNamespace()) is None
 
 
 def test_scheduler_outputs_build_on_installed_vllm():

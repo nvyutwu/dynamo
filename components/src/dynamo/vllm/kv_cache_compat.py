@@ -160,6 +160,25 @@ def manager_is_state(manager: Any, *, strict: bool = False) -> bool:
     return mamba is not None and isinstance(manager, mamba)
 
 
+def manager_mamba_cache_mode(manager: Any) -> str | None:
+    """Mamba cache mode of a manager: "align", "none", or None for non-Mamba.
+
+    Before vLLM #63830 managers carry ``mamba_cache_mode``. After it the mode
+    follows prefix caching: a Mamba manager with prefix caching keeps aligned
+    block-boundary states ("align"), otherwise one running state ("none").
+    """
+    mode = getattr(manager, "mamba_cache_mode", None)
+    if mode is not None:
+        return mode
+    params = getattr(getattr(manager, "manager_config", None), "params", None)
+    if hasattr(params, "enable_prefix_caching") and (
+        hasattr(params, "num_prefill_checkpoint_blocks")
+        or hasattr(params, "num_speculative_blocks")
+    ):
+        return "align" if params.enable_prefix_caching else "none"
+    return None
+
+
 def manager_num_prefill_checkpoint_blocks(manager: Any) -> int:
     """Mamba 'align' prefill-checkpoint blocks of a manager (0 if none).
 
@@ -199,6 +218,9 @@ def group_policy_fields(group: Any) -> dict[str, Any]:
     for name in ("sliding_window", "attention_chunk_size", "mamba_cache_mode"):
         if hasattr(params, name):
             out[name] = getattr(params, name)
+    if "mamba_cache_mode" not in out and hasattr(params, "enable_prefix_caching"):
+        # vLLM #63830 removed mamba_cache_mode: Mamba prefix caching is "align".
+        out["mamba_cache_mode"] = "align" if params.enable_prefix_caching else "none"
     for name in ("block_size", "dcp_sharded"):
         if hasattr(group, name):
             out[name] = getattr(group, name)

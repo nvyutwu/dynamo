@@ -3065,7 +3065,7 @@ class InstrumentedScheduler(AsyncScheduler):
                     ),
                     "block_size": getattr(manager, "block_size", None),
                     "admission_cap": self._kvwarm_admission_cap(manager),
-                    "mamba_cache_mode": getattr(manager, "mamba_cache_mode", None),
+                    "mamba_cache_mode": kv_cache_compat.manager_mamba_cache_mode(manager),
                     "num_prefill_checkpoint_blocks": (
                         kv_cache_compat.manager_num_prefill_checkpoint_blocks(manager)
                     ),
@@ -3861,7 +3861,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 # same cap used by vLLM's full-sequence admission check.
                 blocks = min(blocks, admission_cap)
 
-            mamba_cache_mode = getattr(manager, "mamba_cache_mode", None)
+            mamba_cache_mode = kv_cache_compat.manager_mamba_cache_mode(manager)
             speculative_blocks = getattr(manager, "num_speculative_blocks", 0)
             if not isinstance(speculative_blocks, int):
                 speculative_blocks = 0
@@ -6407,7 +6407,7 @@ class InstrumentedScheduler(AsyncScheduler):
             ),
         )
         align_headroom = sum(
-            getattr(manager, "mamba_cache_mode", None) == "align"
+            kv_cache_compat.manager_mamba_cache_mode(manager) == "align"
             for manager in self.kv_cache_manager.coordinator.single_type_managers
         )
         return align_headroom + sum(
