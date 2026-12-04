@@ -39,7 +39,7 @@ def _mamba_spec():
 
 def _mamba_align_params():
     """Layer params for an aligned Mamba group on the installed vLLM."""
-    fields = getattr(stm.MambaManager.Params, "__dataclass_fields__", {})
+    fields = getattr(getattr(stm.MambaManager, "Params", None), "__dataclass_fields__", {})
     if "mamba_cache_mode" in fields:
         return {"mamba_cache_mode": "align"}
     return {"enable_prefix_caching": True}  # vLLM #63830
@@ -202,7 +202,7 @@ def test_manager_mamba_cache_mode_across_63830():
 
 @pytest.mark.skipif(
     "enable_prefix_caching"
-    not in getattr(stm.MambaManager.Params, "__dataclass_fields__", {}),
+    not in getattr(getattr(stm.MambaManager, "Params", None), "__dataclass_fields__", {}),
     reason="vLLM before #63830",
 )
 def test_manager_mamba_cache_mode_real_params():
