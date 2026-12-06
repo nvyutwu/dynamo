@@ -25,6 +25,7 @@ use crate::protocols::common::extensions::{
 
 pub mod aggregator;
 mod delta;
+mod tool_argument_bounds;
 pub mod tool_parser_v2;
 pub(crate) mod unified_parser;
 

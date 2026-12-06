@@ -56,6 +56,7 @@ use uuid::Uuid;
 use crate::protocols::openai::GuidedToolConstraint;
 
 use super::NvCreateChatCompletionStreamResponse;
+use super::tool_argument_bounds::StringLengthBounds;
 
 #[cfg(test)]
 use dynamo_protocols::types::ChatCompletionToolChoiceOption;
@@ -959,6 +960,14 @@ fn later_unescaped_quote_closes(chars: &[(usize, char)]) -> Vec<[bool; 3]> {
     closes
 }
 
+fn kimi_k3_length_bounds(family: &str, tools: &[Tool]) -> StringLengthBounds {
+    if family == KIMI_K3_UNIFIED_FAMILY {
+        StringLengthBounds::from_tools(tools)
+    } else {
+        StringLengthBounds::default()
+    }
+}
+
 /// Map dynamo's v1 [`ToolDefinition`]s onto the v2 parser's [`Tool`] shape.
 pub(super) fn to_v2_tools(tools: Option<&[ToolDefinition]>) -> Vec<Tool> {
     tools
@@ -1566,6 +1575,8 @@ pub(crate) struct ChoiceState {
     pending_parsed_tool_calls: HashMap<usize, String>,
     /// Whether any tool-call delta was emitted, including a streamed fragment.
     tool_emitted: bool,
+    length_bounds: StringLengthBounds,
+    call_arguments: HashMap<usize, (Option<String>, String)>,
     /// The parser errored. Later chunks pass through as plain text instead of failing
     /// the request — a parser bug must not turn a served answer into a 500.
     failed: bool,
@@ -1643,6 +1654,8 @@ impl ChoiceState {
             parser_call_completion: HashMap::new(),
             pending_parsed_tool_calls: HashMap::new(),
             tool_emitted: false,
+            length_bounds: kimi_k3_length_bounds(family, tools),
+            call_arguments: HashMap::new(),
             failed: false,
         })
     }
@@ -1671,6 +1684,8 @@ impl ChoiceState {
             parser_call_completion: HashMap::new(),
             pending_parsed_tool_calls: HashMap::new(),
             tool_emitted: false,
+            length_bounds: kimi_k3_length_bounds(family, tools),
+            call_arguments: HashMap::new(),
             failed: false,
         })
     }
@@ -1914,6 +1929,26 @@ impl ChoiceState {
                     self.pending_parsed_tool_calls.remove(&tool_index);
                 } else {
                     self.pending_tool_calls.insert(tool_index);
+                }
+                let complete = *complete;
+                if self.call_arguments.contains_key(&tool_index)
+                    || call
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| self.length_bounds.has_tool(name))
+                {
+                    let (name, arguments) = self.call_arguments.entry(tool_index).or_default();
+                    if name.is_none() {
+                        name.clone_from(&call.name);
+                    }
+                    arguments.push_str(&call.arguments);
+                    if complete
+                        && let Some((Some(name), arguments)) =
+                            self.call_arguments.remove(&tool_index)
+                    {
+                        self.length_bounds
+                            .check_serialized(&self.family, &name, &arguments);
+                    }
                 }
                 // The OpenAI streaming tool-call contract: the FIRST chunk for a tool
                 // index carries id + type + name, later chunks carry only argument
@@ -2348,6 +2383,7 @@ fn parse_complete_in_mode(
 ) -> anyhow::Result<CompleteOutput> {
     let tools = to_v2_tools(Some(tool_definitions));
     let mut parser = create_unified_parser_for_family(family, &tools)?;
+    let length_bounds = kimi_k3_length_bounds(family, &tools);
     // `batch_tool_output_mode` drops to `Native` on observed markup even when the
     // constraint reconstructed a `GuidedJsonNamed` pin. That native fallback recovers
     // whatever tool name the markup happens to contain, so it must be checked against
@@ -2434,6 +2470,7 @@ fn parse_complete_in_mode(
                     );
                     continue;
                 }
+                length_bounds.check(family, &name, &arguments);
                 tool_calls.push(ChatCompletionMessageToolCall {
                     id,
                     r#type: FunctionType::Function,
@@ -8606,6 +8643,8 @@ pub(crate) mod tests {
             parser_call_completion: HashMap::new(),
             pending_parsed_tool_calls: HashMap::new(),
             tool_emitted: false,
+            length_bounds: StringLengthBounds::default(),
+            call_arguments: HashMap::new(),
             failed: false,
         };
 
@@ -10050,6 +10089,106 @@ pub(crate) mod tests {
             ids.len(),
             "{ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_length_violations_pass_through_unchanged() {
+        let tools = vec![ToolDefinition {
+            name: "get_weather".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string", "maxLength": 3}},
+                "required": ["city"]
+            })),
+            strict: None,
+        }];
+        let raw = kimi_k3_weather_turn(&["Tokyo", "Rio"]);
+        let before = super::super::tool_argument_bounds::thread_length_violations();
+
+        let batch = parse_complete(
+            KIMI_K3_UNIFIED_FAMILY,
+            &raw,
+            &GuidedToolConstraint::None,
+            &tools,
+        )
+        .unwrap();
+        let batch_arguments: Vec<_> = batch
+            .tool_calls
+            .iter()
+            .map(|call| call.function.arguments.clone())
+            .collect();
+        assert_eq!(
+            batch_arguments,
+            [r#"{"city":"Tokyo"}"#, r#"{"city":"Rio"}"#]
+        );
+        assert_eq!(
+            super::super::tool_argument_bounds::thread_length_violations(),
+            before + 1
+        );
+
+        let pieces: Vec<String> = raw
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(7)
+            .map(|piece| piece.iter().collect())
+            .collect();
+        let last = pieces.len() - 1;
+        let output = apply_stream(
+            stream::iter(
+                pieces
+                    .iter()
+                    .enumerate()
+                    .map(|(position, piece)| chunk(piece, position == last))
+                    .collect::<Vec<_>>(),
+            ),
+            Some(tools.clone()),
+            Some(ChatCompletionToolChoiceOption::Auto),
+            false,
+            UnifiedParserStartingState::None,
+            KIMI_K3_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let mut streamed = std::collections::BTreeMap::<u32, String>::new();
+        for call in collect_choices(&output)
+            .iter()
+            .filter_map(|choice| choice.delta.tool_calls.as_ref())
+            .flatten()
+        {
+            if let Some(arguments) = call.function.as_ref().and_then(|f| f.arguments.as_ref()) {
+                streamed.entry(call.index).or_default().push_str(arguments);
+            }
+        }
+        let streamed: Vec<_> = streamed
+            .values()
+            .map(|arguments| serde_json::from_str::<serde_json::Value>(arguments).unwrap())
+            .collect();
+        assert_eq!(
+            streamed,
+            [
+                serde_json::json!({"city": "Tokyo"}),
+                serde_json::json!({"city": "Rio"})
+            ]
+        );
+        assert_eq!(
+            super::super::tool_argument_bounds::thread_length_violations(),
+            before + 2
+        );
+    }
+
+    #[test]
+    fn length_bounds_are_checked_only_for_kimi_k3() {
+        let tools = to_v2_tools(Some(&[ToolDefinition {
+            name: "get_weather".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string", "maxLength": 3}}
+            })),
+            strict: None,
+        }]));
+        assert!(!kimi_k3_length_bounds(KIMI_K3_UNIFIED_FAMILY, &tools).is_empty());
+        assert!(kimi_k3_length_bounds(QWEN3_UNIFIED_FAMILY, &tools).is_empty());
+        assert!(kimi_k3_length_bounds(KIMI_K2_UNIFIED_FAMILY, &tools).is_empty());
     }
 
     #[tokio::test]
