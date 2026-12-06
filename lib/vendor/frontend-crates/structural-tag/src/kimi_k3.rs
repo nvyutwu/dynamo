@@ -366,11 +366,7 @@ fn string_length_regex(schema: &Map<String, Value>) -> Option<String> {
     if min_len > 4096 || max_len.is_some_and(|max_len| max_len > 4096 || min_len > max_len) {
         return None;
     }
-    match max_len {
-        Some(max_len) => Some(format!("{STRING_ATOM}{{{min_len},{max_len}}}")),
-        None if schema.contains_key("minLength") => Some(format!("{STRING_ATOM}{{{min_len},}}")),
-        None => None,
-    }
+    (max_len.is_some() || schema.contains_key("minLength")).then(|| format!("{STRING_ATOM}*"))
 }
 
 fn has_unescaped_trailing_dollar(pattern: &str) -> bool {
@@ -1250,18 +1246,74 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn string_content_enforces_min_length_without_a_maximum() {
-        let value = serde_json::to_value(
-            string_content_format(&json!({
-                "type": "string",
-                "minLength": 2
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    fn string_content_length_bounds_emit_unbounded_atom() {
+        for schema in [
+            json!({"type": "string", "minLength": 2}),
+            json!({"type": "string", "maxLength": 200}),
+            json!({"type": "string", "maxLength": 1000}),
+            json!({"type": "string", "maxLength": 4096}),
+            json!({"type": "string", "minLength": 2000}),
+            json!({"type": "string", "minLength": 0, "maxLength": 0}),
+            json!({"type": "string", "minLength": 10, "maxLength": 4096}),
+            json!({"allOf": [{"type": "string", "maxLength": 500}, {"minLength": 20}]}),
+        ] {
+            let value =
+                serde_json::to_value(string_content_format(&schema).unwrap().unwrap()).unwrap();
+            assert_eq!(value["type"], "regex", "{schema}");
+            assert_eq!(value["pattern"], format!("{STRING_ATOM}*"), "{schema}");
+        }
+    }
 
-        assert_eq!(value["type"], "regex");
-        assert_eq!(value["pattern"], format!("{STRING_ATOM}{{2,}}"));
+    #[test]
+    fn string_content_length_bounds_above_limit_stay_any_text() {
+        for schema in [
+            json!({"type": "string", "maxLength": 20000}),
+            json!({"type": "string", "minLength": 5000}),
+        ] {
+            let value =
+                serde_json::to_value(string_content_format(&schema).unwrap().unwrap()).unwrap();
+            assert_eq!(value["type"], "any_text", "{schema}");
+        }
+    }
+
+    #[test]
+    fn string_content_impossible_length_bounds_have_no_format() {
+        assert!(
+            string_content_format(&json!({"type": "string", "minLength": 9, "maxLength": 3}))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn auto_grammar_has_no_counted_repetition_for_bounded_strings() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "maxLength": 200},
+                "content": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "summary": {"type": "string", "minLength": 2000},
+                "mode": {"type": "string", "enum": ["a", "bb"], "maxLength": 1},
+                "tag": {"type": "string", "pattern": "^v[0-9]{1,3}$", "maxLength": 8},
+                "count": {"type": "integer", "minimum": 1}
+            },
+            "required": ["path", "content"]
+        });
+        let tools = [Tool {
+            name: "write_file",
+            parameters: &parameters,
+        }];
+        let rendered = serde_json::to_string(&build_auto(&tools, false).unwrap()).unwrap();
+        let counted = regex::Regex::new(r"\{[0-9]+,[0-9]*\}").unwrap();
+
+        assert!(
+            !counted.is_match(&rendered.replace("(?:v[0-9]{1,3})", "")),
+            "counted repetition in {rendered}"
+        );
+        assert!(rendered.contains(&format!("\"pattern\":\"{STRING_ATOM}*\"")));
+        assert!(rendered.contains("(?:v[0-9]{1,3})"));
+        assert!(rendered.contains("\"value\":\"a\""));
+        assert!(!rendered.contains("\"value\":\"bb\""));
     }
 
     #[test]

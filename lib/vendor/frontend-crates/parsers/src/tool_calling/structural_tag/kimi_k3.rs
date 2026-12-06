@@ -488,9 +488,9 @@ mod tests {
 
         assert_eq!(arguments[0]["content"]["type"], "or");
         assert_eq!(arguments[0]["content"]["elements"][0]["value"], "fast");
-        assert_eq!(arguments[1]["content"]["pattern"], r"(?:[^<]|<[^|]){0,8}");
+        assert_eq!(arguments[1]["content"]["pattern"], r"(?:[^<]|<[^|])*");
         assert_eq!(arguments[2]["content"]["pattern"], "(?:item-[0-9]+)");
-        assert_eq!(arguments[3]["content"]["pattern"], r"(?:[^<]|<[^|]){0,0}");
+        assert_eq!(arguments[3]["content"]["pattern"], r"(?:[^<]|<[^|])*");
     }
 
     #[test]
