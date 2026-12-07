@@ -63,7 +63,7 @@ request-trace-s3 = ["dynamo-llm/request-trace-s3"]
 aisimulate-core = { version = "=0.13.0-dev.202610240000000082", optional = true, features = ["python"] }
 dynamo-runtime = { path = "../../runtime" }
 dynamo-mocker = { path = "../../mocker" }
-dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates-221fead8.git", rev = "e2eea7e73a9f688597fe9b8d89583f370461a7f0" }
+dynamo-parsers = { git = "https://github.com/nvyutwu/frontend-crates-221fead8.git", rev = "844bac3008ce15cc4ebdfdeda206781d013c58fd" }
 dynamo-backend-common = { path = "../../backend-common" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 dynamo-sglang-sidecar = { path = "../../sidecar/sglang" }
