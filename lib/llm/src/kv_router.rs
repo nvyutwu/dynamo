@@ -555,6 +555,10 @@ fn map_scheduler_error(error: scheduling::KvSchedulerError) -> anyhow::Error {
         }
         scheduling::KvSchedulerError::DeadlineExceeded => (ErrorType::DeadlineExceeded, false),
         scheduling::KvSchedulerError::AllEligibleWorkersFiltered => (ErrorType::Unavailable, false),
+        scheduling::KvSchedulerError::NoEndpoints => {
+            tracing::warn!("KV router cannot route request: {error}");
+            (ErrorType::Unavailable, false)
+        }
         _ => return error.into(),
     };
 
@@ -2030,6 +2034,19 @@ mod tests {
 
         assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
 
+        let error = map_scheduler_error(KvSchedulerError::NoEndpoints);
+        let dynamo_error = crate::http::service::error::find_canonical_error_in_chain(error.as_ref())
+            .expect("no eligible worker should produce a DynamoError");
+        assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+        assert_eq!(
+            dynamo_error.message(),
+            "no endpoints available to route work"
+        );
+        assert!(matches!(
+            crate::http::service::error::http_action_for_error(dynamo_error),
+            crate::http::service::error::ClientErrorAction::Respond { status, .. } if status.as_u16() == 503
+        ));
+
         let error = map_scheduler_error(KvSchedulerError::AllEligibleWorkersOverloaded);
         let dynamo_error = error
             .downcast_ref::<DynamoError>()
@@ -3294,13 +3311,17 @@ mod tests {
                     );
                     router.free("queued").await.unwrap();
                 }
-                None => assert!(matches!(
+                None => assert_eq!(
                     result
                         .err()
                         .expect("no eligible worker")
-                        .downcast_ref::<KvSchedulerError>(),
-                    Some(KvSchedulerError::NoEndpoints)
-                )),
+                        .downcast_ref::<DynamoError>()
+                        .map(|error| (error.error_type(), error.message())),
+                    Some((
+                        ErrorType::Unavailable,
+                        "no endpoints available to route work"
+                    ))
+                ),
             }
             assert_eq!(router.pending_count(), 0);
             for id in ["busy-a", "busy-b"] {
