@@ -3431,7 +3431,7 @@ def _kv_failure_request(remote_prefill=True):
 @pytest.mark.asyncio
 async def test_decode_kv_load_failure_before_first_token_is_migratable():
     handler = _kv_failure_handler([([], "error")])
-    with pytest.raises(mod.StreamIncomplete, match="before its first token"):
+    with pytest.raises(mod.WorkerOverloaded, match="before its first token"):
         async for _ in handler._generate_token_mode(
             _kv_failure_request(), MagicMock(), "req-kv"
         ):
@@ -3452,7 +3452,7 @@ async def test_decode_error_after_tokens_is_not_migrated():
 
 
 @pytest.mark.asyncio
-async def test_aggregated_error_is_not_migrated():
+async def test_error_without_remote_prefill_is_not_migrated():
     handler = _kv_failure_handler([([], "error")], disaggregation_mode="AGGREGATED")
     chunks = [
         chunk
@@ -3462,3 +3462,23 @@ async def test_aggregated_error_is_not_migrated():
     ]
     assert chunks[-1]["finish_reason"] == "error"
     assert chunks[-1]["token_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_decode_cancelled_before_first_token_is_not_migrated():
+    handler = _kv_failure_handler([([], "abort")])
+    chunks = [
+        chunk
+        async for chunk in handler._generate_token_mode(
+            _kv_failure_request(), MagicMock(), "req-kv"
+        )
+    ]
+    assert chunks[-1]["finish_reason"] == "cancelled"
+
+
+def test_is_error_finish_forms():
+    assert mod._is_error_finish("error")
+    assert mod._is_error_finish("error: No outputs from vLLM engine")
+    assert not mod._is_error_finish("errors")
+    assert not mod._is_error_finish("cancelled")
+    assert not mod._is_error_finish(None)

@@ -89,12 +89,7 @@ from dynamo.llm import (
     register_model,
     unregister_model,
 )
-from dynamo.llm.exceptions import (
-    EngineShutdown,
-    InvalidArgument,
-    StreamIncomplete,
-    WorkerOverloaded,
-)
+from dynamo.llm.exceptions import EngineShutdown, InvalidArgument, WorkerOverloaded
 from dynamo.runtime import Client
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import (
@@ -4114,7 +4109,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             and not tok.get("token_ids")
                             and _is_error_finish(tok.get("finish_reason"))
                         ):
-                            raise StreamIncomplete(
+                            raise WorkerOverloaded(
                                 f"Decode request {request_id} failed before its "
                                 "first token, most likely loading KV from the "
                                 f"prefill worker ({tok.get('finish_reason')})"
