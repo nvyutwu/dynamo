@@ -89,7 +89,12 @@ from dynamo.llm import (
     register_model,
     unregister_model,
 )
-from dynamo.llm.exceptions import EngineShutdown, InvalidArgument, WorkerOverloaded
+from dynamo.llm.exceptions import (
+    EngineShutdown,
+    InvalidArgument,
+    StreamIncomplete,
+    WorkerOverloaded,
+)
 from dynamo.runtime import Client
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import (
@@ -575,6 +580,12 @@ def _accumulate_engine_data(
     if request_prompt_token_ids and "prompt_token_ids" not in engine_data:
         engine_data["prompt_token_ids"] = list(request_prompt_token_ids)
     tok["engine_data"] = engine_data
+
+
+def _is_error_finish(finish_reason: Any) -> bool:
+    return isinstance(finish_reason, str) and (
+        finish_reason == "error" or finish_reason.startswith("error:")
+    )
 
 
 def _serialize_routed_experts(
@@ -4055,6 +4066,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 )
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
+                emitted_tokens = 0
                 try:
                     async for tok in self.generate_tokens(
                         prompt,
@@ -4096,6 +4108,18 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 "prompt_tokens_details"
                             ] = prefill_prompt_tokens_details
 
+                        if (
+                            kv_params is not None
+                            and emitted_tokens == 0
+                            and not tok.get("token_ids")
+                            and _is_error_finish(tok.get("finish_reason"))
+                        ):
+                            raise StreamIncomplete(
+                                f"Decode request {request_id} failed before its "
+                                "first token, most likely loading KV from the "
+                                f"prefill worker ({tok.get('finish_reason')})"
+                            )
+                        emitted_tokens += len(tok.get("token_ids") or [])
                         if want_engine_data:
                             _accumulate_engine_data(
                                 tok,
