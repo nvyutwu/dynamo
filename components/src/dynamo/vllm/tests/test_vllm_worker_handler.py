@@ -3668,3 +3668,118 @@ class TestRLAdminRouteHardening:
         await guard.abort()
         assert len(escalated) == 1
         assert isinstance(escalated[0], EngineDeadError)
+
+
+def _kv_failure_handler(engine_chunks, disaggregation_mode="DECODE"):
+    handler = _make_decode_handler(disaggregation_mode=disaggregation_mode)
+    handler._multimodal_request_processor.prepare_input = AsyncMock(
+        side_effect=lambda request, *a, **k: PreparedMultimodalInput(
+            request=request, multi_modal_data=None, mm_processor_kwargs=None
+        )
+    )
+    handler._build_prompt_from_request = MagicMock(
+        return_value=PatchedTokensPrompt(prompt_token_ids=[1, 2, 3])
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def fake_generate(*args, **kwargs):
+        for token_ids, finish_reason in engine_chunks:
+            yield RequestOutput(
+                request_id="req-kv",
+                prompt=None,
+                prompt_token_ids=[1, 2, 3],
+                prompt_logprobs=None,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="",
+                        token_ids=token_ids,
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason=finish_reason,
+                        stop_reason=None,
+                    )
+                ],
+                finished=finish_reason is not None,
+            )
+
+    handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
+    return handler
+
+
+def _kv_failure_request(remote_prefill=True):
+    request = {
+        "token_ids": [1, 2, 3],
+        "sampling_options": {},
+        "stop_conditions": {"max_tokens": 4},
+        "output_options": {},
+    }
+    if remote_prefill:
+        request["prefill_result"] = {
+            "disaggregated_params": {
+                "kv_transfer_params": {
+                    "do_remote_prefill": True,
+                    "remote_block_ids": [0],
+                    "remote_engine_id": "p0",
+                    "remote_request_id": "req-kv-p",
+                }
+            }
+        }
+    return request
+
+
+@pytest.mark.asyncio
+async def test_decode_kv_load_failure_before_first_token_is_migratable():
+    handler = _kv_failure_handler([([], "error")])
+    with pytest.raises(mod.WorkerOverloaded, match="before its first token"):
+        async for _ in handler._generate_token_mode(
+            _kv_failure_request(), MagicMock(), "req-kv"
+        ):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_decode_error_after_tokens_is_not_migrated():
+    handler = _kv_failure_handler([([11], None), ([], "error")])
+    chunks = [
+        chunk
+        async for chunk in handler._generate_token_mode(
+            _kv_failure_request(), MagicMock(), "req-kv"
+        )
+    ]
+    assert chunks[0]["token_ids"] == [11]
+    assert chunks[-1]["finish_reason"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_error_without_remote_prefill_is_not_migrated():
+    handler = _kv_failure_handler([([], "error")], disaggregation_mode="AGGREGATED")
+    chunks = [
+        chunk
+        async for chunk in handler._generate_token_mode(
+            _kv_failure_request(remote_prefill=False), MagicMock(), "req-kv"
+        )
+    ]
+    assert chunks[-1]["finish_reason"] == "error"
+    assert chunks[-1]["token_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_decode_cancelled_before_first_token_is_not_migrated():
+    handler = _kv_failure_handler([([], "abort")])
+    chunks = [
+        chunk
+        async for chunk in handler._generate_token_mode(
+            _kv_failure_request(), MagicMock(), "req-kv"
+        )
+    ]
+    assert chunks[-1]["finish_reason"] == "cancelled"
+
+
+def test_is_error_finish_forms():
+    assert mod._is_error_finish("error")
+    assert mod._is_error_finish("error: No outputs from vLLM engine")
+    assert not mod._is_error_finish("errors")
+    assert not mod._is_error_finish("cancelled")
+    assert not mod._is_error_finish(None)
