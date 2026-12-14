@@ -352,6 +352,9 @@ where
     /// Delivered tokens replayed in the active attempt's prompt. The worker counts them in its
     /// `prompt_tokens` although the client received them as completion.
     replayed_tokens: u32,
+    /// Generated tokens cannot be replayed (guided decoding): migration is allowed only until
+    /// the first token is delivered.
+    replay_unsafe: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -388,25 +391,19 @@ where
         // `jail_seed` / `track_response`), but generated-token penalties and thinking-token
         // budgets are not.
 
-        // Disable migration for structured-output (guided-decoding) requests.
+        // Structured-output (guided-decoding) requests migrate only before their first token.
         // Inference backends initialize the guided-decoding FSM (finite state machine) fresh
         // for every new request and only advance it on newly-generated tokens, not on
         // context/prompt tokens. Migrating a partial structured-output response would replay
         // already-generated tokens as context, causing the FSM to restart from the schema
         // root and producing duplicated or nested JSON. This applies to all backends
-        // (vLLM, SGLang, TRT-LLM) equally. Propagate the error cleanly instead.
-        if preprocessed_request
+        // (vLLM, SGLang, TRT-LLM) equally. Before any token is delivered there is nothing to
+        // replay and the retry is a fresh request, so `track_response` disables migration on
+        // the first delivered token and later errors propagate cleanly.
+        let replay_unsafe = preprocessed_request
             .sampling_options
             .guided_decoding
-            .is_some()
-        {
-            if retries_left > 0 {
-                tracing::warn!(
-                    "Guided-decoding request: migration disabled — FSM state is not transferable (applies to all backends)"
-                );
-            }
-            retries_left = 0;
-        }
+            .is_some();
 
         if preprocessed_request.sampling_options.n.unwrap_or(1) > 1 {
             if retries_left > 0 {
@@ -446,6 +443,7 @@ where
             pending_migration: None,
             prompt_len,
             replayed_tokens: 0,
+            replay_unsafe,
         };
         slf.new_stream(None).await?;
         slf.exceed_max_seq_len(0); // disable migration if prompt len > max_seq_len
@@ -766,6 +764,15 @@ where
         // counter already at zero; keeping this behind the replay guard below
         // would drop its tokens from `migration retries exhausted`.
         self.completed_tokens += token_ids.len();
+
+        if self.replay_unsafe && !token_ids.is_empty() && self.retries_left > 0 {
+            tracing::debug!(
+                "Guided-decoding request: migration disabled after the first token - FSM state is not transferable"
+            );
+            self.retries_left = 0;
+            self.release_replay_prompt_if_final();
+            return;
+        }
 
         // Everything past this point rebuilds replay state for a *future*
         // attempt. Once no retry can happen there is nothing to replay onto,
