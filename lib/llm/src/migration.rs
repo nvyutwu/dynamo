@@ -2720,6 +2720,103 @@ mod tests {
         );
     }
 
+    fn guided_request(max_tokens: u32) -> PreprocessedRequest {
+        let mut request = create_mock_request(max_tokens);
+        request.sampling_options.guided_decoding = Some(GuidedDecodingOptions::new(
+            Some(serde_json::json!({"type": "object", "properties": {"name": {"type": "string"}}})),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        request
+    }
+
+    async fn run_guided(
+        behavior: MockBehavior,
+        migration_limit: u32,
+    ) -> (Vec<Annotated<BackendOutput>>, Arc<Metrics>) {
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
+            Arc::new(MockEngine::new(behavior, 10, 100, context_id.clone()));
+        let metrics = Arc::new(Metrics::new());
+        let mut retry_manager = RetryManager::build(
+            Arc::new(Controller::new(context_id)),
+            BTreeMap::new(),
+            guided_request(10),
+            engine,
+            migration_limit,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            metrics.clone(),
+            None,
+        )
+        .await
+        .expect("Failed to build RetryManager");
+        let mut responses = Vec::new();
+        while let Some(response) = retry_manager.next().await {
+            responses.push(response);
+        }
+        (responses, metrics)
+    }
+
+    fn assert_full_success(responses: &[Annotated<BackendOutput>]) {
+        assert_eq!(responses.len(), 10);
+        for (i, response) in responses.iter().enumerate() {
+            assert!(response.err().is_none(), "response {i} is an error");
+            assert_eq!(
+                response.data.as_ref().unwrap().token_ids,
+                vec![101 + i as u32]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guided_decoding_migrates_stream_failure_before_first_token() {
+        let (responses, metrics) = run_guided(MockBehavior::MidStreamFail { fail_after: 0 }, 3).await;
+        assert_full_success(&responses);
+        assert_eq!(metrics.get_migration_ongoing_request_count(TEST_MODEL), 1);
+    }
+
+    #[tokio::test]
+    async fn guided_decoding_migrates_dispatch_failure() {
+        let (responses, metrics) = run_guided(MockBehavior::FailThenSuccess, 3).await;
+        assert_full_success(&responses);
+        assert_eq!(metrics.get_migration_new_request_count(TEST_MODEL), 1);
+    }
+
+    #[tokio::test]
+    async fn guided_decoding_keeps_replay_state_until_first_token() {
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
+            Arc::new(MockEngine::new(MockBehavior::Success, 2, 100, context_id.clone()));
+        let mut manager = RetryManager::build(
+            Arc::new(Controller::new(context_id)),
+            BTreeMap::new(),
+            guided_request(2),
+            engine,
+            3,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            Arc::new(Metrics::new()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(manager.retries_left > 0);
+        assert!(manager.request.migration_state.is_some());
+        let prompt = manager.request.token_ids.clone();
+
+        let first = manager.next().await.unwrap();
+        assert!(first.err().is_none());
+        assert_eq!(manager.retries_left, 0);
+        assert!(manager.request.token_ids.is_empty());
+        assert_eq!(manager.request.stop_conditions.max_tokens, Some(2));
+        assert!(!prompt.is_empty());
+    }
+
     /// Test case 9: max_seq_len exceeded limit + 1 disables migration
     ///
     /// Boundary test: prompt has 3 tokens, max_seq_len = 5. After 2 generated tokens the
