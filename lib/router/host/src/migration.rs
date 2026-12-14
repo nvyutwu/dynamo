@@ -3262,8 +3262,8 @@ mod tests {
     /// from the schema root while treating already-generated tokens as context, producing
     /// duplicated or nested JSON in the final response.
     ///
-    /// Fix: Disable migration for structured-output requests by zeroing retries_left in
-    /// RetryManager::build() when guided_decoding is set, propagating the error cleanly.
+    /// Fix: Disable migration for structured-output requests once their first token is
+    /// delivered (`track_response` disables further attempts), propagating the error cleanly.
     ///
     /// Expected behavior BEFORE fix: All 10 responses received (migration happened — wrong)
     /// Expected behavior AFTER fix: 3 successful + 1 error (migration blocked — correct)
@@ -3403,7 +3403,8 @@ mod tests {
 
     #[tokio::test]
     async fn guided_decoding_migrates_stream_failure_before_first_token() {
-        let (responses, metrics) = run_guided(MockBehavior::MidStreamFail { fail_after: 0 }, 3).await;
+        let (responses, metrics) =
+            run_guided(MockBehavior::MidStreamFail { fail_after: 0 }, 3).await;
         assert_full_success(&responses);
         assert_eq!(metrics.get_migration_ongoing_request_count(TEST_MODEL), 1);
     }
@@ -3418,8 +3419,9 @@ mod tests {
     #[tokio::test]
     async fn guided_decoding_keeps_replay_state_until_first_token() {
         let context_id = uuid::Uuid::new_v4().to_string();
-        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
-            Arc::new(MockEngine::new(MockBehavior::Success, 2, 100, context_id.clone()));
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> = Arc::new(
+            MockEngine::new(MockBehavior::Success, 2, 100, context_id.clone()),
+        );
         let mut manager = RetryManager::build(
             Arc::new(Controller::new(context_id)),
             BTreeMap::new(),
@@ -3433,16 +3435,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(manager.retries_left > 0);
+        assert!(manager.attempts.has_remaining());
         assert!(manager.request.migration_state.is_some());
-        let prompt = manager.request.token_ids.clone();
+        assert_eq!(manager.request.token_ids.as_ref(), &[1, 2, 3]);
 
         let first = manager.next().await.unwrap();
         assert!(first.err().is_none());
-        assert_eq!(manager.retries_left, 0);
+        assert!(!manager.attempts.has_remaining());
         assert!(manager.request.token_ids.is_empty());
         assert_eq!(manager.request.stop_conditions.max_tokens, Some(2));
-        assert!(!prompt.is_empty());
     }
 
     /// Test case 9: max_seq_len exceeded limit + 1 disables migration
