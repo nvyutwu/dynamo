@@ -74,6 +74,7 @@ ALLOWED_COLLECTION_ENV_MUTATIONS = frozenset(
         "PYTORCH_NVML_BASED_CUDA_CHECK",
         "TLLM_LOG_LEVEL",
         "OMPI_MCA_coll_ucc_enable",
+        "TORCH_DIST_USE_NCCL2",
     }
 )
 
