@@ -5,9 +5,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dynamo_backend_common::{
-    CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, LLMEngineOutput,
-    MultimodalData, PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason,
-    TopLogprob, usage,
+    CompletionUsage, DisaggregationMode, DynamoError, GuidedDecodingOptions, KvHint, KvHintAction,
+    LLMEngineOutput, MultimodalData, PrefillResult, PreprocessedRequest, PromptTokensDetails,
+    StopReason, TopLogprob, usage,
 };
 use dynamo_frontend_protocols::worker::{preprocessed_mm_identifier, preprocessed_mm_routing_hash};
 use serde::Deserialize;
@@ -20,6 +20,7 @@ use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 const PEER: &str = "vLLM";
 const KV_TRANSFER_PARAMS: &str = "kv_transfer_params";
 const EC_TRANSFER_PARAMS: &str = "ec_transfer_params";
+const KV_HINT_PAYLOAD: &str = "kv_hints action payload";
 use crate::proto as pb;
 
 const VLLM_LOGPROB_FLOOR: f64 = -9999.0;
@@ -78,6 +79,7 @@ pub(crate) fn build_generate_request(
     mut request: PreprocessedRequest,
     request_id: String,
     mode: DisaggregationMode,
+    use_json_hints: bool,
 ) -> Result<pb::GenerateRequest, DynamoError> {
     validate_request(&request, mode)?;
     validate_multimodal_cache_uuids(&request)?;
@@ -120,6 +122,14 @@ pub(crate) fn build_generate_request(
         }
     }
 
+    // As in the Python worker, the decode leg of a prefill handoff gets no hint.
+    let kv_hints = match mode {
+        DisaggregationMode::Aggregated | DisaggregationMode::Prefill => request
+            .kv_hint
+            .take()
+            .map(|hint| kv_hint_to_proto(hint, use_json_hints)),
+        DisaggregationMode::Decode | DisaggregationMode::Encode => None,
+    };
     let has_raw_media = request_has_raw_media(&request);
     let has_preprocessed_media = request_has_preprocessed_media(&request);
     let has_raw_media_metadata = has_raw_media
@@ -252,13 +262,15 @@ pub(crate) fn build_generate_request(
             seed: sampling.seed,
         }),
         decoding: Some(pb::DecodingParameters {
-            presence_penalty: sampling.presence_penalty.unwrap_or(0.0),
-            frequency_penalty: sampling.frequency_penalty.unwrap_or(0.0),
-            repetition_penalty: sampling.repetition_penalty.unwrap_or(0.0),
+            presence_penalty: sampling.presence_penalty,
+            frequency_penalty: sampling.frequency_penalty,
+            repetition_penalty: sampling.repetition_penalty,
             logit_bias: sampling.logit_bias.unwrap_or_default(),
             allowed_token_ids,
-            structured_output: structured_output(sampling.guided_decoding)?,
+            legacy_structured_output: structured_output(sampling.guided_decoding)?,
             bad_words_token_ids,
+            structured_output: None,
+            repetition_detection: None,
         }),
         stopping: Some(pb::StoppingCriteria {
             max_new_tokens,
@@ -285,6 +297,7 @@ pub(crate) fn build_generate_request(
             // Only vLLM's text uses this; the frontend applies the request's
             // skip_special_tokens when it decodes.
             skip_special_tokens: None,
+            prompt_media: false,
         }),
         kv: Some(kv),
         truncate_prompt_tokens: 0,
@@ -294,10 +307,73 @@ pub(crate) fn build_generate_request(
         lora_name,
         watermarking: None,
         engine_reasoning_gate,
-        kv_hints: None,
+        media_io_kwargs: None,
+        stream_interval: None,
+        kv_hints,
+        extra_args_json: None,
     })
 }
 
+/// Lowers the router's hint to vLLM's envelope. vLLM reads each action's
+/// payload by its type.
+///
+/// vLLM 0.36 and later read `payload_json`, which carries 64-bit integers
+/// such as block hashes losslessly. Older servers only read
+/// `google.protobuf.Struct`, whose numbers are doubles, so an integer above
+/// 2^53 cannot pass exactly and that advisory action is dropped.
+fn kv_hint_to_proto(hint: KvHint, use_json_payload: bool) -> pb::KvHintsEnvelope {
+    let KvHint {
+        protocol_version,
+        message_id,
+        actions,
+    } = hint;
+    let actions = actions
+        .into_iter()
+        .filter_map(|action| {
+            let KvHintAction {
+                action_id,
+                action_type,
+                action_version,
+                payload,
+            } = action;
+            let payload = serde_json::Value::Object(payload.into_iter().collect());
+            let payload_encoding = if use_json_payload {
+                match serde_json::to_string(&payload) {
+                    Ok(json) => Some(pb::kv_hint_action::PayloadEncoding::PayloadJson(json)),
+                    Err(error) => {
+                        tracing::warn!(
+                            %message_id, %action_id, %action_type, %error,
+                            "Dropping a KV hint action that could not be encoded as JSON"
+                        );
+                        return None;
+                    }
+                }
+            } else {
+                match json_to_struct_v14(payload, KV_HINT_PAYLOAD) {
+                    Ok(payload) => Some(pb::kv_hint_action::PayloadEncoding::Payload(payload)),
+                    Err(error) => {
+                        tracing::warn!(
+                            %message_id, %action_id, %action_type, %error,
+                            "Dropping a KV hint action that vLLM gRPC cannot carry exactly"
+                        );
+                        return None;
+                    }
+                }
+            };
+            Some(pb::KvHintAction {
+                action_id,
+                action_type,
+                action_version,
+                payload_encoding,
+            })
+        })
+        .collect();
+    pb::KvHintsEnvelope {
+        protocol_version,
+        message_id,
+        actions,
+    }
+}
 pub(crate) fn data_parallel_rank(
     request: &PreprocessedRequest,
     mode: DisaggregationMode,
@@ -512,7 +588,8 @@ fn take_engine_reasoning_gate(
         (reasoning_ended.is_some() || chat_template_kwargs.is_some()).then_some(
             pb::EngineReasoningGate {
                 reasoning_ended,
-                chat_template_kwargs,
+                chat_template_kwargs_encoding: chat_template_kwargs
+                    .map(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs),
             },
         ),
     )
@@ -1078,7 +1155,7 @@ fn stop_token_ids(
 
 fn structured_output(
     guided: Option<GuidedDecodingOptions>,
-) -> Result<Option<pb::decoding_parameters::StructuredOutput>, DynamoError> {
+) -> Result<Option<pb::decoding_parameters::LegacyStructuredOutput>, DynamoError> {
     let Some(guided) = guided else {
         return Ok(None);
     };
@@ -1088,7 +1165,7 @@ fn structured_output(
         ));
     }
 
-    use pb::decoding_parameters::StructuredOutput;
+    use pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
     let mut values = Vec::new();
     if let Some(json) = guided.json {
         values.push(StructuredOutput::Json(json.to_string()));
@@ -1098,7 +1175,7 @@ fn structured_output(
     }
     if let Some(choice) = guided.choice {
         values.push(StructuredOutput::Choice(
-            pb::decoding_parameters::StringChoices { choices: choice },
+            pb::structured_output::StringChoices { choices: choice },
         ));
     }
     if let Some(grammar) = guided.grammar {
@@ -1206,12 +1283,14 @@ fn build_kv_parameters(
         cache_salt: cache_salt
             .map(|cache_salt| format!("{DYNAMO_CACHE_SALT_PREFIX}{cache_salt}"))
             .unwrap_or_default(),
-        kv_transfer_params: kv_transfer_params
+        kv_transfer_params_encoding: kv_transfer_params
             .map(|value| json_to_struct_v14(value, KV_TRANSFER_PARAMS))
-            .transpose()?,
-        ec_transfer_params: ec_transfer_params
+            .transpose()?
+            .map(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams),
+        ec_transfer_params_encoding: ec_transfer_params
             .map(|value| json_to_struct_v14(value, EC_TRANSFER_PARAMS))
-            .transpose()?,
+            .transpose()?
+            .map(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams),
     })
 }
 
@@ -1323,6 +1402,8 @@ pub(crate) struct ResponseState {
     mode: DisaggregationMode,
     /// The prefill leg's prefix-cache hit count, when it reported one.
     prefill_cached_tokens: Option<u32>,
+    /// The engine's prefix-cache hit count from `PromptInfo`, when reported early.
+    prompt_cached_tokens: Option<u32>,
     output_logprobs: Option<u32>,
     expect_prompt_logprobs: bool,
     prompt_info: Option<pb::PromptInfo>,
@@ -1346,6 +1427,7 @@ impl ResponseState {
                 .as_ref()
                 .and_then(|prefill| prefill.prompt_tokens_details.as_ref())
                 .and_then(|details| details.cached_tokens),
+            prompt_cached_tokens: None,
             output_logprobs: request.output_options.logprobs,
             expect_prompt_logprobs: request.output_options.prompt_logprobs.is_some(),
             prompt_info: None,
@@ -1360,6 +1442,10 @@ impl ResponseState {
                 .clone()
                 .unwrap_or_default(),
         }
+    }
+
+    pub(crate) fn prompt_cached_tokens(&self) -> Option<u32> {
+        self.prompt_cached_tokens
     }
 
     pub(crate) fn reported_completion_tokens(&self) -> u32 {
@@ -1479,7 +1565,9 @@ impl ResponseState {
         let completion_tokens = self.reported_completion_tokens();
         mapped.finish_reason = Some(match reason {
             pb::finish_info::FinishReason::Length => dynamo_backend_common::FinishReason::Length,
-            pb::finish_info::FinishReason::Stop => dynamo_backend_common::FinishReason::Stop,
+            pb::finish_info::FinishReason::Stop | pb::finish_info::FinishReason::Repetition => {
+                dynamo_backend_common::FinishReason::Stop
+            }
             pb::finish_info::FinishReason::Aborted => {
                 dynamo_backend_common::FinishReason::Cancelled
             }
@@ -1501,8 +1589,10 @@ impl ResponseState {
                 .then_some(StopReason::Int(i64::from(id))),
             pb::finish_info::StopReason::StopString(value) => Some(StopReason::String(value)),
         });
-        mapped.completion_usage =
-            Some(self.completion_usage(completion_tokens, finish.num_cached_tokens));
+        mapped.completion_usage = Some(self.completion_usage(
+            completion_tokens,
+            finish.num_cached_tokens.or(self.prompt_cached_tokens),
+        ));
         if self.mode.is_encode() {
             if matches!(
                 mapped.finish_reason,
@@ -1519,24 +1609,27 @@ impl ResponseState {
                     mapped.finish_reason
                 )));
             }
-            let params = finish
-                .ec_transfer_params
-                .map(|value| struct_to_json_v14(value, PEER, EC_TRANSFER_PARAMS))
-                .transpose()?
-                .and_then(|value| value.as_object().cloned())
-                .ok_or_else(|| {
-                    client::protocol_error("encode terminal is missing valid ec_transfer_params")
-                })?;
+            let params = decode_finish_json(
+                finish.ec_transfer_params_json,
+                finish.ec_transfer_params,
+                EC_TRANSFER_PARAMS,
+            )?
+            .and_then(|value| value.as_object().cloned())
+            .ok_or_else(|| {
+                client::protocol_error("encode terminal is missing valid ec_transfer_params")
+            })?;
             return Ok(Some(LLMEngineOutput::encode_terminal(params)));
         }
         if self.mode.is_prefill() && reason == pb::finish_info::FinishReason::Aborted {
             self.attach_prompt_data(&mut mapped);
             return Ok(Some(mapped));
         }
-        mapped.disaggregated_params = finish
-            .kv_transfer_params
-            .map(|value| struct_to_json_v14(value, PEER, KV_TRANSFER_PARAMS).map(Box::new))
-            .transpose()?;
+        mapped.disaggregated_params = decode_finish_json(
+            finish.kv_transfer_params_json,
+            finish.kv_transfer_params,
+            KV_TRANSFER_PARAMS,
+        )?
+        .map(Box::new);
         if self.mode.is_prefill() && mapped.disaggregated_params.is_none() {
             return Err(client::protocol_error(
                 "prefill terminal is missing kv_transfer_params",
@@ -1588,6 +1681,9 @@ impl ResponseState {
     }
 
     fn consume_prompt_info(&mut self, prompt: pb::PromptInfo) -> Result<(), DynamoError> {
+        if let Some(cached) = prompt.num_cached_tokens {
+            self.prompt_cached_tokens = Some(cached);
+        }
         if prompt.num_prompt_tokens != self.prompt_tokens {
             if !self.has_media {
                 return Err(client::protocol_error(format!(
@@ -1636,6 +1732,27 @@ impl ResponseState {
         self.prompt_info = Some(prompt);
         Ok(())
     }
+}
+
+fn decode_finish_json(
+    json: Option<String>,
+    fallback: Option<prost_types_v14::Struct>,
+    field: &str,
+) -> Result<Option<serde_json::Value>, DynamoError> {
+    if let Some(raw) = json {
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+            client::protocol_error(format!("{PEER} {field} is invalid JSON: {error}"))
+        })?;
+        if !value.is_object() {
+            return Err(client::protocol_error(format!(
+                "{PEER} {field} JSON is not a JSON object"
+            )));
+        }
+        return Ok(Some(value));
+    }
+    fallback
+        .map(|value| struct_to_json_v14(value, PEER, field))
+        .transpose()
 }
 
 fn prompt_logprobs_to_json(prompt: pb::PromptInfo) -> serde_json::Value {
