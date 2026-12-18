@@ -64,11 +64,31 @@ def test_populate_kv_cache_capacity_publishes_engine_values():
         "tokensPerBlock": 64,
         "maxNumTokens": 7872,
     }
+    engine.get_helix_cp_size.return_value = 1
 
     block_size = _populate_kv_cache_capacity(runtime_config, engine, 32)
 
     assert runtime_config.total_kv_blocks == 123
     assert block_size == 64
+
+
+def test_populate_kv_cache_capacity_scales_block_size_by_helix_cp(caplog):
+    runtime_config = mock.Mock()
+    engine = mock.Mock()
+    engine.get_kv_cache_capacity.return_value = {
+        "maxNumBlocks": 43254,
+        "tokensPerBlock": 64,
+        "maxNumTokens": 2768256,
+    }
+    engine.get_helix_cp_size.return_value = 8
+
+    with caplog.at_level("INFO"):
+        block_size = _populate_kv_cache_capacity(runtime_config, engine, 32)
+
+    assert runtime_config.total_kv_blocks == 43254
+    assert block_size == 512
+    assert runtime_config.total_kv_blocks * block_size == 22146048
+    assert "max_kv_tokens=22146048" in caplog.text
 
 
 def test_populate_kv_cache_capacity_falls_back_when_unavailable(caplog):

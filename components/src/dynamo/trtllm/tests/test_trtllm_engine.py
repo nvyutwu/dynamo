@@ -64,6 +64,38 @@ class TestTensorRTLLMEngine:
 
         assert engine.get_kv_cache_capacity() == {}
 
+    @pytest.mark.parametrize(
+        ("cp_size", "cp_config", "expected"),
+        [
+            (8, {"cp_type": "HELIX", "tokens_per_block": 64}, 8),
+            (8, {"cp_type": "helix"}, 8),
+            (4, mock.Mock(cp_type=mock.Mock(value="HELIX")), 4),
+            (8, {"cp_type": "ULYSSES"}, 1),
+            (8, None, 1),
+            (1, {"cp_type": "HELIX"}, 1),
+        ],
+    )
+    def test_get_helix_cp_size(self, cp_size, cp_config, expected):
+        engine = TensorRTLLMEngine(engine_args={})
+        engine._llm = mock.Mock()
+        engine._llm.args = mock.Mock(context_parallel_size=cp_size, cp_config=cp_config)
+
+        assert engine.get_helix_cp_size() == expected
+
+    def test_get_helix_cp_size_uses_trtllm_cp_type_enum(self):
+        from tensorrt_llm.mapping import CpType
+
+        engine = TensorRTLLMEngine(engine_args={})
+        engine._llm = mock.Mock()
+        engine._llm.args = mock.Mock(
+            context_parallel_size=8, cp_config=mock.Mock(cp_type=CpType.HELIX)
+        )
+
+        assert engine.get_helix_cp_size() == 8
+
+    def test_get_helix_cp_size_before_initialize(self):
+        assert TensorRTLLMEngine(engine_args={}).get_helix_cp_size() == 1
+
 
 @pytest.mark.asyncio
 async def test_get_llm_engine_forwards_backend():

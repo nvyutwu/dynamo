@@ -691,6 +691,83 @@ async def test_stats_polling_processes_complete_drain_through_batch_handler():
 
 
 @pytest.mark.asyncio
+async def test_stats_polling_reports_helix_ledger_block_usage():
+    pub = publisher_mod.Publisher.__new__(publisher_mod.Publisher)
+    pub._stop_event = threading.Event()
+    pub.engine = MagicMock()
+    pub.metrics_publisher = MagicMock()
+    pub.component_gauges = MagicMock()
+    pub.metrics_collector = None
+    pub.fpm_publisher = None
+    pub._fpm_schema_checked = False
+
+    async def fetch_stats(timeout):
+        yield _build_fake_stat(
+            kvCacheStats={"usedNumBlocks": 21627, "maxNumBlocks": 43254}
+        )
+
+    def publish_metric(*_args, **_kwargs):
+        pub._stop_event.set()
+
+    pub.engine.llm.get_stats_async = fetch_stats
+    pub.metrics_publisher.publish.side_effect = publish_metric
+
+    assert await pub._publish_stats_task() is True
+
+    pub.metrics_publisher.publish.assert_called_once_with(0, kv_used_blocks=21627)
+    pub.component_gauges.set_total_blocks.assert_called_once_with("0", 43254)
+    pub.component_gauges.set_gpu_cache_usage.assert_called_once_with("0", 0.5)
+
+
+def _helix_ledger_stored_event(tokens_in_block):
+    return {
+        "event_id": 1,
+        "attention_dp_rank": 0,
+        "data": {
+            "type": "stored",
+            "parent_hash": None,
+            "blocks": [
+                {
+                    "block_hash": 456,
+                    "tokens": [{"token_id": t} for t in range(tokens_in_block)],
+                }
+            ],
+        },
+    }
+
+
+def test_helix_ledger_block_publishes_at_cp_scaled_block_size():
+    pub = _publisher_for_kv_event_test()
+    pub.kv_block_size = 512
+    publisher = MagicMock()
+    pub.zmq_kv_event_publisher = None
+    pub.kv_event_publishers = {0: publisher}
+
+    pub._handle_kv_event_batch([_helix_ledger_stored_event(512)])
+
+    publisher.publish_batch.assert_called_once()
+    events = publisher.publish_batch.call_args.args[0]
+    assert len(events) == 1
+    assert events[0]["token_ids"] == list(range(512))
+    assert events[0]["num_block_tokens"] == [512]
+    assert events[0]["block_hashes"] == [456]
+
+
+def test_helix_ledger_block_is_dropped_at_physical_page_size(caplog):
+    pub = _publisher_for_kv_event_test()
+    pub.kv_block_size = 64
+    publisher = MagicMock()
+    pub.zmq_kv_event_publisher = None
+    pub.kv_event_publishers = {0: publisher}
+
+    with caplog.at_level(logging.ERROR):
+        pub._handle_kv_event_batch([_helix_ledger_stored_event(512)])
+
+    publisher.publish_batch.assert_not_called()
+    assert "greater than kv_block_size 64" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_polling_loop_bounds_and_resumes_continuously_ready_producer():
     pub = publisher_mod.Publisher.__new__(publisher_mod.Publisher)
     pub._stop_event = threading.Event()

@@ -294,16 +294,21 @@ def _populate_kv_cache_capacity(
         return fallback_block_size
 
     total_kv_blocks = capacity["maxNumBlocks"]
-    kv_cache_block_size = capacity["tokensPerBlock"]
-    if total_kv_blocks <= 0 or kv_cache_block_size <= 0:
+    tokens_per_block = capacity["tokensPerBlock"]
+    if total_kv_blocks <= 0 or tokens_per_block <= 0:
         raise ValueError(f"Invalid TRT-LLM KV-cache capacity: {capacity}")
 
+    helix_cp_size = engine.get_helix_cp_size()
+    kv_cache_block_size = tokens_per_block * helix_cp_size
     runtime_config.total_kv_blocks = total_kv_blocks
     logging.info(
         "TRT-LLM KV-cache capacity: total_kv_blocks=%d, "
-        "kv_cache_block_size=%d, max_kv_tokens=%d",
+        "kv_cache_block_size=%d (tokens_per_block=%d x helix_cp_size=%d), "
+        "max_kv_tokens=%d",
         total_kv_blocks,
         kv_cache_block_size,
+        tokens_per_block,
+        helix_cp_size,
         total_kv_blocks * kv_cache_block_size,
     )
     return kv_cache_block_size

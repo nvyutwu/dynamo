@@ -180,6 +180,23 @@ class TensorRTLLMEngine:
             return {}
         return get_capacity()
 
+    def get_helix_cp_size(self) -> int:
+        if not self._llm:
+            return 1
+        args = getattr(self.llm, "args", None)
+        cp_size = getattr(args, "context_parallel_size", 1)
+        if not isinstance(cp_size, int) or cp_size <= 1:
+            return 1
+        cp_config = getattr(args, "cp_config", None)
+        if isinstance(cp_config, dict):
+            cp_type = cp_config.get("cp_type")
+        else:
+            cp_type = getattr(cp_config, "cp_type", None)
+        cp_type = getattr(cp_type, "value", cp_type)
+        if not isinstance(cp_type, str) or cp_type.upper() != "HELIX":
+            return 1
+        return cp_size
+
     @staticmethod
     def _is_unsupported_encoder_arch(model_path: str) -> bool:
         """Return True if *model_path*'s architecture is not supported by
