@@ -214,6 +214,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         perl-modules-5.38 \
         zlib1g \
         zlib1g-dev; \
+    for pkg in openssh-client openssh-server openssh-sftp-server; do \
+        if [ ! -s "/usr/share/doc/${pkg}/copyright" ]; then \
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --reinstall "$pkg"; \
+        fi; \
+        test -s "/usr/share/doc/${pkg}/copyright"; \
+    done; \
     ARCH_ALT=$([ "${TARGETARCH}" = "amd64" ] && echo "x86_64" || echo "aarch64"); \
     printf '%s\n' \
         "/usr/local/tensorrt/lib" \
