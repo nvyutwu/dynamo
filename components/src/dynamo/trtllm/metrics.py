@@ -29,16 +29,21 @@ This module adds metrics that have no engine/runtime/frontend equivalent:
   - KV transfer metrics (success counter, latency, throughput, per-request bytes)
   - Abort tracking
   - KV event buffer drain telemetry
+  - Speculative-decoding acceptance counters per finished request
 """
 
 import logging
+from collections.abc import Sequence
 from datetime import timedelta
+from typing import Optional
 
 from prometheus_client import Counter, Gauge, Histogram
 
 from dynamo.prometheus_names import trtllm_additional as metric_names
 
 logger = logging.getLogger(__name__)
+
+MAX_SPEC_DECODE_POSITION_LABELS = 16
 
 # Histogram buckets for KV cache transfer metrics
 KV_TRANSFER_LATENCY_BUCKETS = (
@@ -185,6 +190,27 @@ class AdditionalMetricsCollector:
             labelnames=self._labelnames,
         )
 
+        self.spec_decode_num_drafts = Counter(
+            metric_names.SPEC_DECODE_NUM_DRAFTS_TOTAL,
+            "Speculative-decoding verification rounds with draft tokens",
+            labelnames=self._labelnames,
+        )
+        self.spec_decode_num_draft_tokens = Counter(
+            metric_names.SPEC_DECODE_NUM_DRAFT_TOKENS_TOTAL,
+            "Draft tokens proposed",
+            labelnames=self._labelnames,
+        )
+        self.spec_decode_num_accepted_tokens = Counter(
+            metric_names.SPEC_DECODE_NUM_ACCEPTED_TOKENS_TOTAL,
+            "Draft tokens accepted",
+            labelnames=self._labelnames,
+        )
+        self.spec_decode_num_accepted_tokens_per_pos = Counter(
+            metric_names.SPEC_DECODE_NUM_ACCEPTED_TOKENS_PER_POS_TOTAL,
+            "Draft tokens accepted per draft position",
+            labelnames=[*self._labelnames, "position"],
+        )
+
         logger.info("AdditionalMetricsCollector initialized")
 
     # --- Request helpers ---
@@ -258,3 +284,29 @@ class AdditionalMetricsCollector:
         """Record TRT-LLM event IDs skipped between two observed events."""
         if missing_events > 0:
             self.kv_event_id_gap_events.labels(*self._labelvalues).inc(missing_events)
+
+    def record_spec_decode(
+        self,
+        per_pos_drafted: Optional[Sequence[int]],
+        per_pos_accepted: Optional[Sequence[int]],
+        spec_dec_totals: Optional[Sequence[int]] = None,
+    ) -> None:
+        if not per_pos_drafted or per_pos_drafted[0] <= 0:
+            return
+        per_pos_accepted = list(per_pos_accepted or ())
+        if spec_dec_totals:
+            accepted, drafted = int(spec_dec_totals[0]), int(spec_dec_totals[1])
+        else:
+            accepted, drafted = sum(per_pos_accepted), sum(per_pos_drafted)
+        self.spec_decode_num_drafts.labels(*self._labelvalues).inc(per_pos_drafted[0])
+        if drafted > 0:
+            self.spec_decode_num_draft_tokens.labels(*self._labelvalues).inc(drafted)
+        if accepted > 0:
+            self.spec_decode_num_accepted_tokens.labels(*self._labelvalues).inc(
+                accepted
+            )
+        for pos, count in enumerate(per_pos_accepted[:MAX_SPEC_DECODE_POSITION_LABELS]):
+            if count > 0:
+                self.spec_decode_num_accepted_tokens_per_pos.labels(
+                    *self._labelvalues, str(pos)
+                ).inc(count)

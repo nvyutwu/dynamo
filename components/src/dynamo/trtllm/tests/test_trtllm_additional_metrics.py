@@ -267,6 +267,68 @@ class TestAdditionalMetricsCollector(unittest.TestCase):
             7,
         )
 
+    _LABELS = {
+        "model_name": "test-model",
+        "disaggregation_mode": "prefill_and_decode",
+        "engine_type": "trtllm",
+    }
+
+    def _spec(self, name, position=None):
+        labels = dict(self._LABELS)
+        if position is not None:
+            labels["position"] = str(position)
+        return self.registry.get_sample_value(
+            f"trtllm_request_spec_decode_{name}_total", labels
+        )
+
+    def test_spec_decode_counters_match_vllm_semantics(self):
+        drafted = [10] * 7 + [0] * 9
+        accepted = [8, 7, 5, 4, 2, 1, 0] + [0] * 9
+        self.collector.record_spec_decode(drafted, accepted, (27, 70))
+
+        self.assertEqual(self._spec("num_drafts"), 10)
+        self.assertEqual(self._spec("num_draft_tokens"), 70)
+        self.assertEqual(self._spec("num_accepted_tokens"), 27)
+        self.assertEqual(
+            [self._spec("num_accepted_tokens_per_pos", p) for p in range(6)],
+            [8, 7, 5, 4, 2, 1],
+        )
+        self.assertIsNone(self._spec("num_accepted_tokens_per_pos", 6))
+        self.assertAlmostEqual(
+            1 + self._spec("num_accepted_tokens") / self._spec("num_drafts"), 3.7
+        )
+
+    def test_spec_decode_accumulates_across_requests(self):
+        self.collector.record_spec_decode([4, 4, 4], [3, 2, 1], (6, 12))
+        self.collector.record_spec_decode([2, 2, 2], [2, 0, 0], (2, 6))
+
+        self.assertEqual(self._spec("num_drafts"), 6)
+        self.assertEqual(self._spec("num_draft_tokens"), 18)
+        self.assertEqual(self._spec("num_accepted_tokens"), 8)
+        self.assertEqual(self._spec("num_accepted_tokens_per_pos", 0), 5)
+
+    def test_spec_decode_skips_requests_without_drafts(self):
+        self.collector.record_spec_decode([0] * 16, [0] * 16, None)
+        self.collector.record_spec_decode(None, None, None)
+        self.collector.record_spec_decode([], [], None)
+
+        self.assertIsNone(self._spec("num_drafts"))
+        self.assertIsNone(self._spec("num_accepted_tokens"))
+
+    def test_spec_decode_falls_back_to_per_position_sums(self):
+        self.collector.record_spec_decode([5, 5, 3], [4, 2, 1], None)
+
+        self.assertEqual(self._spec("num_drafts"), 5)
+        self.assertEqual(self._spec("num_draft_tokens"), 13)
+        self.assertEqual(self._spec("num_accepted_tokens"), 7)
+
+    def test_spec_decode_caps_position_labels(self):
+        self.collector.record_spec_decode([1] * 20, [1] * 20, (20, 20))
+
+        self.assertEqual(self._spec("num_accepted_tokens"), 20)
+        self.assertEqual(self._spec("num_accepted_tokens_per_pos", 15), 1)
+        self.assertIsNone(self._spec("num_accepted_tokens_per_pos", 16))
+
     def test_no_duplicate_metrics(self):
         """Test that removed duplicate metrics are not present."""
         output = generate_latest(self.registry).decode()
@@ -428,6 +490,39 @@ class TestHandlerBaseFileLevelRegression(unittest.TestCase):
             "record_kv_transfer_success() was not found in handler_base.py — "
             "the instrumentation the regression test is meant to verify has "
             "moved or been removed.",
+        )
+
+    def test_spec_decode_recorded_from_finished_result(self):
+        handler_path = (
+            Path(__file__).resolve().parent
+            / ".."
+            / "request_handlers"
+            / "handler_base.py"
+        ).resolve()
+        tree = ast.parse(handler_path.read_text(encoding="utf-8"))
+        calls = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            test_src = ast.unparse(node.test)
+            if "res.finished" not in test_src or "metrics_collector" not in test_src:
+                continue
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "record_spec_decode"
+                ):
+                    calls.append(sub)
+        self.assertEqual(len(calls), 1)
+        args = [ast.unparse(arg) for arg in calls[0].args]
+        self.assertEqual(
+            args,
+            [
+                "getattr(res, 'per_pos_drafted', None)",
+                "getattr(res, 'per_pos_accepted', None)",
+                "getattr(res, 'spec_dec_totals', None)",
+            ],
         )
 
 

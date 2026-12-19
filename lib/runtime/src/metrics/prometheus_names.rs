@@ -882,6 +882,21 @@ pub mod trtllm_additional {
 
     /// Total number of missing TRT-LLM KV event IDs detected by Dynamo
     pub const KV_EVENT_ID_GAP_EVENTS_TOTAL: &str = "trtllm_kv_event_id_gap_events_total";
+
+    /// Total speculative-decoding verification rounds with draft tokens, counted per finished request
+    pub const SPEC_DECODE_NUM_DRAFTS_TOTAL: &str = "trtllm_request_spec_decode_num_drafts_total";
+
+    /// Total draft tokens proposed, counted per finished request
+    pub const SPEC_DECODE_NUM_DRAFT_TOKENS_TOTAL: &str =
+        "trtllm_request_spec_decode_num_draft_tokens_total";
+
+    /// Total draft tokens accepted, counted per finished request
+    pub const SPEC_DECODE_NUM_ACCEPTED_TOKENS_TOTAL: &str =
+        "trtllm_request_spec_decode_num_accepted_tokens_total";
+
+    /// Total draft tokens accepted at each draft position, counted per finished request
+    pub const SPEC_DECODE_NUM_ACCEPTED_TOKENS_PER_POS_TOTAL: &str =
+        "trtllm_request_spec_decode_num_accepted_tokens_per_pos_total";
 }
 
 // KV cache statistics metrics

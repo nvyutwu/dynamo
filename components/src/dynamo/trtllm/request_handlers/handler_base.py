@@ -1564,6 +1564,14 @@ class HandlerBase(BaseGenerativeHandler):
                                 logging.warning(
                                     "Additional metrics (request finish): %s", e
                                 )
+                        try:
+                            metrics_collector.record_spec_decode(
+                                getattr(res, "per_pos_drafted", None),
+                                getattr(res, "per_pos_accepted", None),
+                                getattr(res, "spec_dec_totals", None),
+                            )
+                        except Exception as e:
+                            logging.warning("Additional metrics (spec decode): %s", e)
 
                     if (
                         res.finished
