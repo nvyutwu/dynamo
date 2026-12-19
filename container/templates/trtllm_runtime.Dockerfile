@@ -554,7 +554,7 @@ WORKDIR /workspace
 {% if target not in ("dev", "local-dev") %}
 {% set aisim_python = "python3" %}
 {% set aisim_installer = "python3 -m pip install --no-cache-dir" %}
-{% set aisim_wheels = "/opt/dynamo/wheelhouse/aisim-*.whl" %}
+{% set aisim_wheels = "/opt/dynamo/wheelhouse/aisim-*.whl 'kubernetes>=32.0.1,<33.0.0' 'zstandard>=0.23.0,<1.0'" %}
 {% include "templates/aisim_install.Dockerfile" %}
 {% endif %}
 
