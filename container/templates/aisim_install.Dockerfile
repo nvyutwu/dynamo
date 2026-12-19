@@ -29,8 +29,7 @@ Path("/tmp/aisim-constraints.txt").write_text(
 PY
 RUN {{ aisim_installer }} --constraint /tmp/aisim-constraints.txt \
         --find-links /opt/dynamo/wheelhouse \
-        /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/aisim-*.whl && \
+        {{ aisim_wheels | default("/opt/dynamo/wheelhouse/ai_dynamo*any.whl /opt/dynamo/wheelhouse/aisim-*.whl") }} && \
     rm /tmp/aisim-constraints.txt && \
     aisimulate --version && \
     {{ aisim_python }} -c 'import dynamo.replay.simulation, aisim_core.sdk.memory.kv_cache, aisim.replay.dashboard'
