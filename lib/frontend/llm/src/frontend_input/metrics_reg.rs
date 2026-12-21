@@ -47,6 +47,33 @@ pub(crate) fn install_nvtx_first_token_hook() {
     }
 }
 
+struct RequestTraceLifecycle;
+
+impl dynamo_metrics::request::RequestLifecycleObserver for RequestTraceLifecycle {
+    fn on_start(&self, request_id: &str) {
+        dynamo_telemetry::request_trace::lifecycle::request_started(request_id);
+    }
+
+    fn on_end(&self, end: &dynamo_metrics::request::RequestLifecycleEnd<'_>) {
+        dynamo_telemetry::request_trace::lifecycle::request_finished(
+            &dynamo_telemetry::request_trace::lifecycle::RequestFinish {
+                request_id: end.request_id,
+                model: end.model,
+                endpoint: end.endpoint,
+                status: end.status,
+                error_type: end.error_type,
+                elapsed: end.elapsed,
+            },
+        );
+    }
+}
+
+pub(crate) fn install_request_trace_lifecycle_observer() {
+    if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
+        dynamo_metrics::request::set_request_lifecycle_observer(Box::new(RequestTraceLifecycle));
+    }
+}
+
 /// Register a stable process identity in one frontend-local metrics registry.
 ///
 /// The frontend creates a custom registry per service instance, so each

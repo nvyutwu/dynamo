@@ -86,6 +86,8 @@ pub(crate) struct RequestTraceRequestMetrics {
     pub(crate) replay: Option<RequestTraceReplayMetrics>,
     #[serde(default)]
     pub(crate) finish_reason_metadata: Option<RequestTraceFinishReasonMetadata>,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -316,6 +318,13 @@ pub fn load_request_trace_records(paths: &[PathBuf]) -> Result<LoadedAgentTrace>
                 );
             }
             if record.event_type == "request_end" {
+                if record.request.as_ref().is_some_and(|request| {
+                    request.replay.is_none()
+                        || (request.status.as_deref() == Some("error")
+                            && request.output_tokens == Some(0))
+                }) {
+                    continue;
+                }
                 let entry = request_entry(record).with_context(|| {
                     format!(
                         "invalid request_end at {}:{}",
@@ -605,6 +614,49 @@ mod tests {
         let error = load_request_trace_records(&[file.path().to_path_buf()]).unwrap_err();
         assert!(error.to_string().contains("failed to parse"));
         assert!(format!("{error:#}").contains("unknown variant `dynamo.request.trace.v2`"));
+    }
+
+    #[test]
+    fn skips_request_end_rows_without_replay() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            r#"{{"schema":"dynamo.request.trace.v1","event_type":"request_end","event_time_unix_ms":1050,"request":{{"request_id":"req-mm","request_received_ms":1000,"output_tokens":4,"replay_omitted_reason":"multimodal","multimodal":{{"item_count":1,"items_by_modality":{{"image_url":1}}}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"schema":"dynamo.request.trace.v1","event_type":"request_end","event_time_unix_ms":1010,"request":{{"request_id":"req-shed","model":"m","endpoint":"chat_completions","status":"error","error_type":"overload","request_received_ms":1000,"total_time_ms":10.0,"output_tokens":0,"replay_omitted_reason":"not_preprocessed"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"schema":"dynamo.request.trace.v1","event_type":"request_end","event_time_unix_ms":1010,"request":{{"request_id":"req-503","request_received_ms":1000,"output_tokens":0,"status":"error","error_type":"unavailable","replay":{{"trace_block_size":2,"input_length":3,"input_sequence_hashes":[11,22]}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"schema":"dynamo.request.trace.v1","event_type":"request_end","event_time_unix_ms":1100,"request":{{"request_id":"req-1","request_received_ms":1000,"output_tokens":4,"status":"success","replay":{{"trace_block_size":2,"input_length":3,"input_sequence_hashes":[11,22]}}}}}}"#
+        )
+        .unwrap();
+
+        let loaded = load_request_trace_records(&[file.path().to_path_buf()]).unwrap();
+        assert_eq!(loaded.requests.len(), 1);
+        assert_eq!(loaded.requests[0].request.request_id, "req-1");
+
+        let mut only_unreplayable = NamedTempFile::new().unwrap();
+        writeln!(
+            only_unreplayable,
+            r#"{{"schema":"dynamo.request.trace.v1","event_type":"request_end","event_time_unix_ms":1050,"request":{{"request_id":"req-mm","request_received_ms":1000,"output_tokens":4,"replay_omitted_reason":"multimodal"}}}}"#
+        )
+        .unwrap();
+        let error =
+            load_request_trace_records(&[only_unreplayable.path().to_path_buf()]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no request_end records with replay")
+        );
     }
 
     #[test]

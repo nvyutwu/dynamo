@@ -102,7 +102,7 @@ pub enum RequestTraceEventSource {
     Harness,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestTraceMetrics {
     pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,8 +137,40 @@ pub struct RequestTraceMetrics {
     pub worker: Option<RequestTraceWorkerInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<RequestReplayMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_omitted_reason: Option<ReplayOmittedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multimodal: Option<RequestTraceMultimodal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason_metadata: Option<FinishReasonMetadata>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayOmittedReason {
+    Multimodal,
+    PromptEmbeds,
+    MultipleChoices,
+    BestOf,
+    BlockSizeUnavailable,
+    NotPreprocessed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestTraceMultimodal {
+    pub item_count: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items_by_modality: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -366,6 +398,11 @@ mod tests {
                     input_length: 4,
                     input_sequence_hashes: vec![11, 22],
                 }),
+                replay_omitted_reason: None,
+                multimodal: None,
+                endpoint: None,
+                status: None,
+                error_type: None,
                 finish_reason_metadata: None,
             }),
             tool: None,

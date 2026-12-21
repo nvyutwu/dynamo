@@ -868,6 +868,27 @@ pub fn set_first_token_hook(hook: FirstTokenHook) {
     let _ = FIRST_TOKEN_HOOK.set(hook);
 }
 
+pub struct RequestLifecycleEnd<'a> {
+    pub request_id: &'a str,
+    pub model: &'a str,
+    pub endpoint: &'a Endpoint,
+    pub streaming: bool,
+    pub status: &'static str,
+    pub error_type: &'static str,
+    pub elapsed: Duration,
+}
+
+pub trait RequestLifecycleObserver: Send + Sync {
+    fn on_start(&self, request_id: &str);
+    fn on_end(&self, end: &RequestLifecycleEnd<'_>);
+}
+
+static LIFECYCLE_OBSERVER: OnceLock<Box<dyn RequestLifecycleObserver>> = OnceLock::new();
+
+pub fn set_request_lifecycle_observer(observer: Box<dyn RequestLifecycleObserver>) {
+    let _ = LIFECYCLE_OBSERVER.set(observer);
+}
+
 /// Track response-specific metrics
 pub struct ResponseMetricCollector {
     metrics: Arc<Metrics>,
@@ -2017,6 +2038,9 @@ impl InflightGuard {
             request_type = %request_type,
             "request received"
         );
+        if let Some(observer) = LIFECYCLE_OBSERVER.get() {
+            observer.on_start(&request_id);
+        }
 
         InflightGuard {
             metrics,
@@ -2163,6 +2187,17 @@ impl Drop for InflightGuard {
                     "request completed"
                 );
             }
+        }
+        if let Some(observer) = LIFECYCLE_OBSERVER.get() {
+            observer.on_end(&RequestLifecycleEnd {
+                request_id: &self.request_id,
+                model: &self.model,
+                endpoint: &self.endpoint,
+                streaming: matches!(self.request_type, RequestType::Stream),
+                status: completion.as_str(),
+                error_type: self.error_type.as_str(),
+                elapsed: Duration::from_secs_f64(duration),
+            });
         }
     }
 }
@@ -2684,6 +2719,100 @@ mod tests {
             .filter(|seen| *seen == rid)
             .count();
         assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn lifecycle_observer_sees_each_guard_start_and_end() {
+        type Seen = (String, String, String, String, bool);
+        static SEEN: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
+        struct Recorder;
+        impl RequestLifecycleObserver for Recorder {
+            fn on_start(&self, request_id: &str) {
+                SEEN.lock().unwrap().push((
+                    request_id.to_owned(),
+                    "start".to_owned(),
+                    String::new(),
+                    String::new(),
+                    false,
+                ));
+            }
+            fn on_end(&self, end: &RequestLifecycleEnd<'_>) {
+                SEEN.lock().unwrap().push((
+                    end.request_id.to_owned(),
+                    end.status.to_owned(),
+                    end.error_type.to_owned(),
+                    end.endpoint.to_string(),
+                    end.streaming,
+                ));
+            }
+        }
+        set_request_lifecycle_observer(Box::new(Recorder));
+
+        let metrics = Arc::new(Metrics::new());
+        let mut overloaded = metrics.clone().create_inflight_guard(
+            "observer-model",
+            Endpoint::ChatCompletions,
+            true,
+            "observer-overload",
+        );
+        overloaded.mark_error(ErrorType::Overload);
+        drop(overloaded);
+        let mut ok = metrics.clone().create_inflight_guard(
+            "observer-model",
+            Endpoint::Completions,
+            false,
+            "observer-ok",
+        );
+        ok.mark_ok();
+        drop(ok);
+        let mut cancelled = metrics.create_inflight_guard(
+            "observer-model",
+            Endpoint::ChatCompletions,
+            true,
+            "observer-cancelled",
+        );
+        cancelled.mark_error(ErrorType::Cancelled);
+        drop(cancelled);
+
+        let seen: Vec<_> = SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.0.starts_with("observer-"))
+            .cloned()
+            .collect();
+        let row = |id: &str, status: &str, error: &str, endpoint: &str, streaming| {
+            (
+                id.to_owned(),
+                status.to_owned(),
+                error.to_owned(),
+                endpoint.to_owned(),
+                streaming,
+            )
+        };
+        assert_eq!(
+            seen,
+            vec![
+                row("observer-overload", "start", "", "", false),
+                row(
+                    "observer-overload",
+                    "error",
+                    "overload",
+                    "chat_completions",
+                    true
+                ),
+                row("observer-ok", "start", "", "", false),
+                row("observer-ok", "success", "", "completions", false),
+                row("observer-cancelled", "start", "", "", false),
+                row(
+                    "observer-cancelled",
+                    "cancelled",
+                    "cancelled",
+                    "chat_completions",
+                    true
+                ),
+            ]
+        );
     }
 
     #[test]

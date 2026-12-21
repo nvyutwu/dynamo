@@ -9164,12 +9164,15 @@ impl
         )?;
 
         tracing::trace!(model = %common_request.model, token_count = common_request.token_ids.len(), ?prompt_injected_reasoning, "Pre-processed request");
-        let trace_state = dynamo_telemetry::request_trace::build_request_end_trace_state(
+        let mut trace_state = dynamo_telemetry::request_trace::build_request_end_trace_state(
             &common_request,
             &tracker,
             &context,
             self.kv_cache_block_size,
         );
+        if let Some(trace_state) = trace_state.as_mut() {
+            trace_state.set_image_tokens(image_tokens);
+        }
         let trace_tokens_enabled = trace_state.is_some();
         let trace_finish_reason_metadata =
             dynamo_telemetry::request_trace::finish_reason_metadata_handle(&trace_state);

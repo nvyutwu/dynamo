@@ -171,6 +171,34 @@ def test_dynamo_v1_matches_lowered_mooncake_windows(tmp_path):
     )
 
 
+def test_dynamo_v1_skips_rows_without_replay(tmp_path):
+    without_replay = _dynamo_rec(110_000, 700, 70)
+    del without_replay["request"]["replay"]
+    without_replay["request"]["replay_omitted_reason"] = "multimodal"
+    rejected = _dynamo_rec(120_000, 900, 0)
+    rejected["request"]["status"] = "error"
+    rejected["request"]["error_type"] = "overload"
+    full_path = _write_trace(
+        tmp_path,
+        [_dynamo_rec(100_000, 100, 10), _dynamo_rec(135_000, 500, 50)],
+        "full.jsonl",
+    )
+    mixed_path = _write_trace(
+        tmp_path,
+        [
+            _dynamo_rec(100_000, 100, 10),
+            without_replay,
+            rejected,
+            _dynamo_rec(135_000, 500, 50),
+        ],
+        "mixed.jsonl",
+    )
+
+    assert extract_metrics_from_trace(mixed_path, 10) == extract_metrics_from_trace(
+        full_path, 10
+    )
+
+
 def test_dynamo_v1_directory_uses_global_origin_across_shards(tmp_path):
     trace_dir = tmp_path / "trace-shards"
     trace_dir.mkdir()

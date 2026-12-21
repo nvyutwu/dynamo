@@ -4,10 +4,8 @@
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use crate::request_trace::RequestReplayMetrics;
 use crate::request_trace::RequestTraceEventSource;
 use crate::request_trace::RequestTracePayload;
-use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
 
 use super::RequestTraceEventType;
@@ -15,7 +13,6 @@ use super::RequestTraceMetrics;
 use super::RequestTraceRecord;
 use super::RequestTraceRouterSelection;
 use super::RequestTraceSchema;
-use super::RequestTraceWorkerInfo;
 use super::publish;
 use dynamo_worker_selection::host::SelectionTrace;
 
@@ -52,65 +49,8 @@ fn event_time_unix_ms_from_request(request: &RequestTraceMetrics) -> u64 {
         })
 }
 
-pub(crate) fn emit_request_end(
-    request_id: String,
-    x_request_id: Option<String>,
-    model: String,
-    tracker: &RequestTracker,
-    replay: RequestReplayMetrics,
-) {
-    let timing = tracker.get_timing_info();
-    let event_time_unix_ms = timing.total_time_ms.map_or_else(unix_time_ms, |elapsed| {
-        timing
-            .request_received_ms
-            .saturating_add(elapsed.max(0.0).round() as u64)
-    });
-    let worker = tracker
-        .get_worker_info()
-        .map(|worker| RequestTraceWorkerInfo {
-            prefill_worker_id: worker.prefill_worker_id,
-            prefill_dp_rank: worker.prefill_dp_rank,
-            decode_worker_id: worker.decode_worker_id,
-            decode_dp_rank: worker.decode_dp_rank,
-        });
-
-    let mut request = RequestTraceMetrics {
-        request_id,
-        x_request_id,
-        model: Some(model),
-        input_tokens: tracker.isl_tokens().map(|v| v as u64),
-        output_tokens: Some(tracker.osl_tokens()),
-        cached_tokens: tracker.cached_tokens().map(|v| v as u64),
-        request_received_ms: Some(timing.request_received_ms),
-        prefill_wait_time_ms: timing.prefill_wait_time_ms,
-        prefill_time_ms: timing.prefill_time_ms,
-        ttft_ms: timing.ttft_ms,
-        total_time_ms: timing.total_time_ms,
-        avg_itl_ms: tracker.avg_itl_ms(),
-        kv_hit_rate: timing.kv_hit_rate,
-        kv_transfer_estimated_latency_ms: timing.kv_transfer_estimated_latency_ms,
-        queue_depth: timing.router_queue_depth.map(|v| v as u64),
-        worker,
-        replay: Some(replay),
-        finish_reason_metadata: None,
-    };
-    sanitize_request(&mut request);
-
-    publish(RequestTraceRecord {
-        schema: RequestTraceSchema::V1,
-        event_type: RequestTraceEventType::RequestEnd,
-        event_time_unix_ms,
-        event_source: None,
-        agent_context: None,
-        request: Some(request),
-        tool: None,
-        selection: None,
-        payload: None,
-    });
-}
-
-pub(crate) fn emit_agent_request_end(
-    agent_context: AgentContext,
+pub(crate) fn publish_request_end(
+    agent_context: Option<AgentContext>,
     mut request: RequestTraceMetrics,
 ) {
     sanitize_request(&mut request);
@@ -118,8 +58,10 @@ pub(crate) fn emit_agent_request_end(
         schema: RequestTraceSchema::V1,
         event_type: RequestTraceEventType::RequestEnd,
         event_time_unix_ms: event_time_unix_ms_from_request(&request),
-        event_source: Some(RequestTraceEventSource::Dynamo),
-        agent_context: Some(agent_context),
+        event_source: agent_context
+            .is_some()
+            .then_some(RequestTraceEventSource::Dynamo),
+        agent_context,
         request: Some(request),
         tool: None,
         selection: None,
@@ -226,7 +168,9 @@ pub(crate) fn validate_tool_record(record: &RequestTraceRecord) -> anyhow::Resul
 mod tests {
     use super::*;
     use crate::request_trace::BUS;
+    use crate::request_trace::RequestReplayMetrics;
     use crate::request_trace::RequestTraceToolEvent;
+    use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 
     #[tokio::test]
     async fn emits_tracker_timing_lengths_and_hashes() {
@@ -238,17 +182,18 @@ mod tests {
         tracker.record_osl(7);
         tracker.record_finish();
 
-        emit_request_end(
+        let mut request = crate::request_trace::request_metrics(
             "req-1".to_string(),
             Some("client-1".to_string()),
             "test-model".to_string(),
-            &tracker,
-            RequestReplayMetrics {
-                trace_block_size: 2,
-                input_length: 3,
-                input_sequence_hashes: vec![11, 22],
-            },
+            Some(&tracker),
         );
+        request.replay = Some(RequestReplayMetrics {
+            trace_block_size: 2,
+            input_length: 3,
+            input_sequence_hashes: vec![11, 22],
+        });
+        publish_request_end(None, request);
 
         let record = loop {
             let record = rx.recv().await.unwrap();

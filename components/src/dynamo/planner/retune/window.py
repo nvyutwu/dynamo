@@ -6,8 +6,9 @@
 It reads ``dynamo.request.trace.v1`` files (in replay, the replay's own trace)
 and hands AISimulate a clean, bare-row file:
 
-* only ``request_end`` rows; every other event type is dropped and
-  ``agent_context`` is stripped (open-loop replay);
+* only ``request_end`` rows with a ``replay`` block that did not fail without
+  output; every other row is dropped and ``agent_context`` is stripped
+  (open-loop replay);
 * request times follow the AISimulate rule: arrival is
   ``request_received_ms``, else ``event_time_unix_ms - round(total_time_ms)``;
   completion is ``request_received_ms + round(total_time_ms)`` when both are
@@ -341,7 +342,15 @@ def _request_end_event(record: dict[str, Any], location: str) -> dict[str, Any] 
         raise ValueError(
             f"expected {TRACE_SCHEMA} at {location}, got {event.get('schema')!r}"
         )
-    return event if event.get("event_type") == "request_end" else None
+    if event.get("event_type") != "request_end":
+        return None
+    request = event.get("request")
+    if isinstance(request, dict) and (
+        request.get("replay") is None
+        or (request.get("status") == "error" and request.get("output_tokens") == 0)
+    ):
+        return None
+    return event
 
 
 def _parse_request_end(

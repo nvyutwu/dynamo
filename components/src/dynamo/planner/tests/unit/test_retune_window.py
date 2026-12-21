@@ -146,6 +146,36 @@ def test_envelope_and_bare_rows_become_sorted_bare_rows(tmp_path):
     ) == (1, 1, 1)
 
 
+def _without_replay(record, reason):
+    del record["request"]["replay"]
+    record["request"]["replay_omitted_reason"] = reason
+    return record
+
+
+def test_rows_without_replay_are_skipped(tmp_path):
+    trace = _write(
+        tmp_path / "a.jsonl",
+        [
+            _request_end("a", 1_000),
+            _without_replay(_request_end("mm", 1_100), "multimodal"),
+            _envelope(_without_replay(_request_end("shed", 1_200), "not_preprocessed")),
+            {
+                **_request_end("rejected", 1_300, output_tokens=0),
+                "request": {
+                    **_request_end("rejected", 1_300, output_tokens=0)["request"],
+                    "status": "error",
+                },
+            },
+        ],
+    )
+
+    result, rows = _window([trace], tmp_path)
+
+    assert result.num_requests == 1
+    assert [row["request"]["request_id"] for row in rows] == ["a"]
+    assert trace_origin_ms([str(trace)]) == 1_000.0
+
+
 def test_missing_received_ms_uses_ais_arrival_rule(tmp_path):
     # Arrival = event - round(total) with Rust rounding (half away from zero).
     trace = _write(

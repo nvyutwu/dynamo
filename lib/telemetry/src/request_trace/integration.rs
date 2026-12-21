@@ -9,8 +9,10 @@ use dynamo_runtime::pipeline::Context;
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{Stream, StreamExt};
 
+use crate::request_trace::lifecycle::{self, ParkedRequestEnd, RequestOutcome};
 use crate::request_trace::{
-    AgentContextTraceState, RequestReplayMetrics, SharedFinishReasonMetadata,
+    AgentContextTraceState, ReplayOmittedReason, RequestReplayMetrics, RequestTraceMultimodal,
+    SharedFinishReasonMetadata,
 };
 use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
@@ -20,7 +22,9 @@ use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 struct RequestTraceRequestEndState {
     request_tracker: Arc<RequestTracker>,
-    replay_metrics: Arc<RequestReplayMetrics>,
+    replay_metrics: Option<Arc<RequestReplayMetrics>>,
+    replay_omitted_reason: Option<ReplayOmittedReason>,
+    multimodal: Option<RequestTraceMultimodal>,
     model: String,
     x_request_id: Option<String>,
 }
@@ -32,20 +36,33 @@ pub struct RequestEndTraceState {
     request_context: Arc<dyn AsyncEngineContext>,
 }
 
-fn request_trace_rejection(common_request: &PreprocessedRequest) -> Option<&'static str> {
+fn replay_omission(common_request: &PreprocessedRequest) -> Option<ReplayOmittedReason> {
     if common_request.prompt_embeds.is_some() {
-        return Some("prompt embeddings are not supported");
+        return Some(ReplayOmittedReason::PromptEmbeds);
     }
     if common_request.multi_modal_data.is_some() {
-        return Some("multimodal inputs are not supported");
+        return Some(ReplayOmittedReason::Multimodal);
     }
     if common_request.sampling_options.n.unwrap_or(1) > 1 {
-        return Some("multiple output choices are not supported");
+        return Some(ReplayOmittedReason::MultipleChoices);
     }
     if common_request.sampling_options.best_of.unwrap_or(1) > 1 {
-        return Some("best_of greater than one is not supported");
+        return Some(ReplayOmittedReason::BestOf);
     }
     None
+}
+
+fn multimodal_summary(common_request: &PreprocessedRequest) -> Option<RequestTraceMultimodal> {
+    let media = common_request.multi_modal_data.as_ref()?;
+    let items_by_modality: std::collections::BTreeMap<String, u64> = media
+        .iter()
+        .map(|(modality, items)| (modality.clone(), items.len() as u64))
+        .collect();
+    Some(RequestTraceMultimodal {
+        item_count: items_by_modality.values().sum(),
+        items_by_modality,
+        image_tokens: None,
+    })
 }
 
 fn shared_replay_metrics(
@@ -87,15 +104,6 @@ fn build_request_end_trace_state_for_policy(
     }
 
     let request_id = context.id();
-    if let Some(reason) = request_trace_rejection(common_request) {
-        tracing::warn!(
-            %request_id,
-            reason,
-            "request trace skipped because the request cannot be represented as one replay request"
-        );
-        return None;
-    }
-
     let request_tracker = match tracker {
         Some(tracker) => tracker.clone(),
         None => {
@@ -107,15 +115,18 @@ fn build_request_end_trace_state_for_policy(
         }
     };
 
-    let replay_metrics = match shared_replay_metrics(&common_request.token_ids, trace_block_size) {
-        Some(metrics) => metrics,
-        None => {
-            tracing::warn!(
-                %request_id,
-                "request trace skipped because the KV cache block size is unavailable"
-            );
-            return None;
-        }
+    let (replay_metrics, replay_omitted_reason) = match replay_omission(common_request) {
+        Some(reason) => (None, Some(reason)),
+        None => match shared_replay_metrics(&common_request.token_ids, trace_block_size) {
+            Some(metrics) => (Some(metrics), None),
+            None => {
+                tracing::warn!(
+                    %request_id,
+                    "request trace omits replay hashes because the KV cache block size is unavailable"
+                );
+                (None, Some(ReplayOmittedReason::BlockSizeUnavailable))
+            }
+        },
     };
 
     let model = common_request.model.clone();
@@ -135,10 +146,13 @@ fn build_request_end_trace_state_for_policy(
     let request = RequestTraceRequestEndState {
         request_tracker,
         replay_metrics,
+        replay_omitted_reason,
+        multimodal: multimodal_summary(common_request),
         model,
         x_request_id,
     };
 
+    lifecycle::trace_built(request_id);
     Some(RequestEndTraceState {
         agent,
         request: Some(request),
@@ -148,37 +162,68 @@ fn build_request_end_trace_state_for_policy(
 }
 
 impl RequestEndTraceState {
-    fn emit(&mut self) {
-        let Some(request_state) = self.request.take() else {
-            return;
-        };
-        if let Some(agent_state) = self.agent.take() {
-            let (agent_context, mut metrics) =
-                super::request_metrics_from_agent_state(agent_state, self.request_id.clone());
-            metrics.replay = Some(super::into_owned_replay_metrics(
-                request_state.replay_metrics,
-            ));
-            super::record::emit_agent_request_end(agent_context, metrics);
-        } else {
-            super::record::emit_request_end(
-                self.request_id.clone(),
-                request_state.x_request_id,
-                request_state.model,
-                &request_state.request_tracker,
-                super::into_owned_replay_metrics(request_state.replay_metrics),
-            );
+    pub fn set_image_tokens(&mut self, image_tokens: Option<usize>) {
+        if let Some(multimodal) = self
+            .request
+            .as_mut()
+            .and_then(|request| request.multimodal.as_mut())
+        {
+            multimodal.image_tokens = image_tokens.map(|tokens| tokens as u64);
         }
+    }
+
+    fn take_request_end(&mut self) -> Option<ParkedRequestEnd> {
+        let request_state = self.request.take()?;
+        let (agent_context, mut request) = match self.agent.take() {
+            Some(agent_state) => {
+                let (agent_context, request) =
+                    super::request_metrics_from_agent_state(agent_state, self.request_id.clone());
+                (Some(agent_context), request)
+            }
+            None => (
+                None,
+                super::request_metrics(
+                    self.request_id.clone(),
+                    request_state.x_request_id,
+                    request_state.model,
+                    Some(&request_state.request_tracker),
+                ),
+            ),
+        };
+        request.replay = request_state
+            .replay_metrics
+            .map(super::into_owned_replay_metrics);
+        request.replay_omitted_reason = request_state.replay_omitted_reason;
+        request.multimodal = request_state.multimodal;
+        Some(ParkedRequestEnd {
+            agent_context,
+            request,
+        })
+    }
+
+    fn finish(&mut self, fallback: Option<RequestOutcome>) {
+        if let Some(parked) = self.take_request_end() {
+            lifecycle::finish_trace(&self.request_id, parked, fallback);
+        }
+    }
+
+    fn emit(&mut self) {
+        self.finish(None);
     }
 }
 
 impl Drop for RequestEndTraceState {
     fn drop(&mut self) {
-        if self.request_context.is_killed() {
-            if let Some(request) = &self.request {
-                request.request_tracker.record_finish_if_missing();
-            }
-            self.emit();
-        }
+        let Some(request) = &self.request else {
+            return;
+        };
+        request.request_tracker.record_finish_if_missing();
+        let fallback = if self.request_context.is_killed() {
+            RequestOutcome::cancelled()
+        } else {
+            RequestOutcome::error_without_type()
+        };
+        self.finish(Some(fallback));
     }
 }
 
@@ -300,11 +345,13 @@ mod tests {
                 agent: None,
                 request: Some(RequestTraceRequestEndState {
                     request_tracker: tracker,
-                    replay_metrics: Arc::new(RequestReplayMetrics {
+                    replay_metrics: Some(Arc::new(RequestReplayMetrics {
                         trace_block_size: 2,
                         input_length: 2,
                         input_sequence_hashes: vec![11],
-                    }),
+                    })),
+                    replay_omitted_reason: None,
+                    multimodal: None,
                     model: "test-model".to_string(),
                     x_request_id: None,
                 }),
@@ -339,36 +386,142 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_request_shapes() {
-        let mut multi_choice = preprocessed_request(SamplingOptions {
+    fn replay_omission_reasons() {
+        let mut request = preprocessed_request(SamplingOptions {
             n: Some(2),
             ..Default::default()
         });
         assert_eq!(
-            request_trace_rejection(&multi_choice),
-            Some("multiple output choices are not supported")
+            replay_omission(&request),
+            Some(ReplayOmittedReason::MultipleChoices)
         );
 
-        multi_choice.sampling_options.n = Some(1);
-        multi_choice.sampling_options.best_of = Some(2);
+        request.sampling_options.n = Some(1);
+        request.sampling_options.best_of = Some(2);
+        assert_eq!(replay_omission(&request), Some(ReplayOmittedReason::BestOf));
+
+        request.sampling_options.best_of = Some(1);
+        request.prompt_embeds = Some("embedding".to_string());
         assert_eq!(
-            request_trace_rejection(&multi_choice),
-            Some("best_of greater than one is not supported")
+            replay_omission(&request),
+            Some(ReplayOmittedReason::PromptEmbeds)
         );
 
-        multi_choice.sampling_options.best_of = Some(1);
-        multi_choice.prompt_embeds = Some("embedding".to_string());
+        request.prompt_embeds = None;
+        request.multi_modal_data = Some(Default::default());
         assert_eq!(
-            request_trace_rejection(&multi_choice),
-            Some("prompt embeddings are not supported")
+            replay_omission(&request),
+            Some(ReplayOmittedReason::Multimodal)
         );
 
-        multi_choice.prompt_embeds = None;
-        multi_choice.multi_modal_data = Some(Default::default());
+        request.multi_modal_data = None;
+        assert_eq!(replay_omission(&request), None);
+    }
+
+    fn built_state(
+        request: &PreprocessedRequest,
+        trace_block_size: usize,
+    ) -> (RequestEndTraceState, Arc<RequestTracker>, String) {
+        let tracker = Arc::new(RequestTracker::new());
+        let context = Context::new(());
+        let request_id = context.id().to_string();
+        let state = build_request_end_trace_state_for_policy(
+            request,
+            &Some(tracker.clone()),
+            &context,
+            trace_block_size,
+            true,
+        )
+        .expect("request trace state");
+        (state, tracker, request_id)
+    }
+
+    #[test]
+    fn unreplayable_requests_emit_request_end_without_replay() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        let mut embeds = preprocessed_request(SamplingOptions::default());
+        embeds.prompt_embeds = Some("embedding".to_string());
+        let cases = [
+            (
+                preprocessed_request(SamplingOptions {
+                    n: Some(3),
+                    ..Default::default()
+                }),
+                2,
+                ReplayOmittedReason::MultipleChoices,
+            ),
+            (
+                preprocessed_request(SamplingOptions {
+                    best_of: Some(2),
+                    ..Default::default()
+                }),
+                2,
+                ReplayOmittedReason::BestOf,
+            ),
+            (embeds, 2, ReplayOmittedReason::PromptEmbeds),
+            (
+                preprocessed_request(SamplingOptions::default()),
+                0,
+                ReplayOmittedReason::BlockSizeUnavailable,
+            ),
+        ];
+        for (request, trace_block_size, reason) in cases {
+            let (mut state, tracker, request_id) = built_state(&request, trace_block_size);
+            tracker.record_osl(5);
+            tracker.record_finish();
+            state.emit();
+
+            let records = drain_request_records(&mut receiver, &request_id);
+            assert_eq!(records.len(), 1, "{reason:?}");
+            let request = records[0].request.as_ref().unwrap();
+            assert!(request.replay.is_none(), "{reason:?}");
+            assert_eq!(request.replay_omitted_reason, Some(reason));
+            assert_eq!(request.output_tokens, Some(5));
+            assert!(request.total_time_ms.is_some());
+            assert!(request.multimodal.is_none());
+        }
+    }
+
+    #[test]
+    fn multimodal_request_end_counts_media_and_image_tokens() {
+        use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        let mut request = preprocessed_request(SamplingOptions::default());
+        let image = || MultimodalData::RawUrl("https://example.com/a.png".to_string());
+        request.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([
+            ("image_url".to_string(), vec![image(), image()]),
+            (
+                "video_url".to_string(),
+                vec![MultimodalData::RawUrl(
+                    "https://example.com/v.mp4".to_string(),
+                )],
+            ),
+        ])));
+        let (mut state, tracker, request_id) = built_state(&request, 2);
+        state.set_image_tokens(Some(512));
+        tracker.record_finish();
+        state.emit();
+
+        let records = drain_request_records(&mut receiver, &request_id);
+        assert_eq!(records.len(), 1);
+        let request = records[0].request.as_ref().unwrap();
+        assert!(request.replay.is_none());
         assert_eq!(
-            request_trace_rejection(&multi_choice),
-            Some("multimodal inputs are not supported")
+            request.replay_omitted_reason,
+            Some(ReplayOmittedReason::Multimodal)
         );
+        let multimodal = request.multimodal.as_ref().unwrap();
+        assert_eq!(multimodal.item_count, 3);
+        assert_eq!(multimodal.items_by_modality["image_url"], 2);
+        assert_eq!(multimodal.items_by_modality["video_url"], 1);
+        assert_eq!(multimodal.image_tokens, Some(512));
+
+        let json = serde_json::to_value(&records[0]).unwrap();
+        assert_eq!(json["request"]["replay_omitted_reason"], "multimodal");
+        assert!(json["request"].get("replay").is_none());
     }
 
     #[test]
@@ -403,7 +556,7 @@ mod tests {
 
     #[test]
     fn cancellation_before_response_stream_emits_request_end() {
-        BUS.init(16);
+        BUS.init(4096);
         let mut receiver = BUS.subscribe();
         let tracker = Arc::new(RequestTracker::new());
         tracker.record_isl(2, None);
@@ -418,11 +571,12 @@ mod tests {
         let request = record.request.as_ref().expect("request payload");
         assert_eq!(request.input_tokens, Some(2));
         assert_eq!(request.output_tokens, Some(0));
+        assert_eq!(request.status.as_deref(), Some("cancelled"));
     }
 
     #[test]
     fn agent_cancellation_finalizes_missing_timing_and_preserves_existing_finish() {
-        BUS.init(64);
+        BUS.init(4096);
         let mut receiver = BUS.subscribe();
         for already_finished in [false, true] {
             let request_id = format!("req-agent-cancel-{already_finished}");
@@ -469,20 +623,276 @@ mod tests {
     }
 
     #[test]
-    fn early_error_without_cancellation_does_not_emit_request_end() {
-        BUS.init(16);
+    fn early_error_without_frontend_emits_error_request_end() {
+        BUS.init(4096);
         let mut receiver = BUS.subscribe();
         let (state, _context) =
             request_end_state("req-pre-stream-error", Arc::new(RequestTracker::new()));
 
         drop(state);
 
-        assert!(drain_request_records(&mut receiver, "req-pre-stream-error").is_empty());
+        let records = drain_request_records(&mut receiver, "req-pre-stream-error");
+        assert_eq!(records.len(), 1);
+        let request = records[0].request.as_ref().unwrap();
+        assert_eq!(request.status.as_deref(), Some("error"));
+        assert!(request.error_type.is_none());
+        assert!(request.replay.is_some());
+        assert!(request.total_time_ms.is_some());
+    }
+
+    fn finish_at<'a>(
+        request_id: &'a str,
+        endpoint: &'a &'static str,
+        status: &'a str,
+        error_type: &'a str,
+    ) -> lifecycle::RequestFinish<'a> {
+        lifecycle::RequestFinish {
+            request_id,
+            model: "test-model",
+            endpoint,
+            status,
+            error_type,
+            elapsed: Duration::from_millis(40),
+        }
+    }
+
+    fn finish<'a>(
+        request_id: &'a str,
+        status: &'a str,
+        error_type: &'a str,
+    ) -> lifecycle::RequestFinish<'a> {
+        finish_at(request_id, &"chat_completions", status, error_type)
+    }
+
+    #[test]
+    fn pre_stream_failure_waits_for_frontend_outcome() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        let tracker = Arc::new(RequestTracker::new());
+        tracker.record_isl(2, None);
+        lifecycle::start_for_test("req-router-503");
+        let (state, _context) = request_end_state("req-router-503", tracker);
+
+        drop(state);
+        assert!(drain_request_records(&mut receiver, "req-router-503").is_empty());
+
+        lifecycle::request_finished(&finish("req-router-503", "error", "unavailable"));
+
+        let records = drain_request_records(&mut receiver, "req-router-503");
+        assert_eq!(records.len(), 1);
+        let request = records[0].request.as_ref().unwrap();
+        assert_eq!(request.status.as_deref(), Some("error"));
+        assert_eq!(request.error_type.as_deref(), Some("unavailable"));
+        assert_eq!(request.endpoint.as_deref(), Some("chat_completions"));
+        assert_eq!(request.input_tokens, Some(2));
+        assert_eq!(request.replay.as_ref().unwrap().input_length, 2);
+        assert!(!lifecycle::tracked("req-router-503"));
+    }
+
+    #[test]
+    fn frontend_rejection_before_preprocessing_emits_request_end() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        lifecycle::start_for_test("req-queue-full");
+
+        lifecycle::request_finished(&finish("req-queue-full", "error", "overload"));
+
+        let records = drain_request_records(&mut receiver, "req-queue-full");
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        let request = record.request.as_ref().unwrap();
+        assert_eq!(request.model.as_deref(), Some("test-model"));
+        assert_eq!(request.status.as_deref(), Some("error"));
+        assert_eq!(request.error_type.as_deref(), Some("overload"));
+        assert_eq!(request.endpoint.as_deref(), Some("chat_completions"));
+        assert_eq!(request.output_tokens, Some(0));
+        assert_eq!(request.total_time_ms, Some(40.0));
+        assert!(request.replay.is_none());
+        assert_eq!(
+            request.replay_omitted_reason,
+            Some(ReplayOmittedReason::NotPreprocessed)
+        );
+        assert_eq!(
+            record.event_time_unix_ms,
+            request.request_received_ms.unwrap() + 40
+        );
+        assert!(!lifecycle::tracked("req-queue-full"));
+    }
+
+    #[test]
+    fn frontend_success_without_trace_state_emits_nothing() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        lifecycle::start_for_test("req-embeddings-ok");
+
+        lifecycle::request_finished(&finish("req-embeddings-ok", "success", ""));
+
+        assert!(drain_request_records(&mut receiver, "req-embeddings-ok").is_empty());
+        assert!(!lifecycle::tracked("req-embeddings-ok"));
+    }
+
+    async fn recv_request(
+        receiver: &mut tokio::sync::broadcast::Receiver<crate::request_trace::RequestTraceRecord>,
+        request_id: &str,
+    ) -> crate::request_trace::RequestTraceRecord {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match receiver.recv().await {
+                    Ok(record)
+                        if record
+                            .request
+                            .as_ref()
+                            .is_some_and(|request| request.request_id == request_id) =>
+                    {
+                        break record;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn streamed_request_carries_frontend_outcome_in_either_order() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        for frontend_first in [true, false] {
+            let request_id = format!("req-streamed-{frontend_first}");
+            let tracker = Arc::new(RequestTracker::new());
+            lifecycle::start_for_test(&request_id);
+            lifecycle::trace_built(&request_id);
+            let (state, _context) = request_end_state(&request_id, tracker.clone());
+            let wrapped = wrap_request_end_stream(
+                Box::pin(TrackerDropStream {
+                    tracker,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }),
+                Some(state),
+            );
+            let (status, error_type) = if frontend_first {
+                ("error", "internal")
+            } else {
+                ("success", "")
+            };
+
+            if frontend_first {
+                lifecycle::request_finished(&finish(&request_id, status, error_type));
+                drop(wrapped);
+            } else {
+                drop(wrapped);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !lifecycle::parked(&request_id) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(drain_request_records(&mut receiver, &request_id).is_empty());
+                lifecycle::request_finished(&finish(&request_id, status, error_type));
+            }
+
+            let record = recv_request(&mut receiver, &request_id).await;
+            let request = record.request.as_ref().unwrap();
+            assert_eq!(request.status.as_deref(), Some(status));
+            assert_eq!(
+                request.error_type.as_deref(),
+                (!error_type.is_empty()).then_some(error_type)
+            );
+            assert_eq!(request.endpoint.as_deref(), Some("chat_completions"));
+            assert_eq!(request.output_tokens, Some(9));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(drain_request_records(&mut receiver, &request_id).is_empty());
+            assert!(!lifecycle::tracked(&request_id));
+        }
+    }
+
+    #[test]
+    fn kill_before_frontend_end_waits_for_frontend_outcome() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        lifecycle::start_for_test("req-deadline");
+        lifecycle::trace_built("req-deadline");
+        let (state, context) = request_end_state("req-deadline", Arc::new(RequestTracker::new()));
+
+        context.kill();
+        drop(state);
+        assert!(drain_request_records(&mut receiver, "req-deadline").is_empty());
+
+        lifecycle::request_finished(&finish("req-deadline", "error", "response_timeout"));
+
+        let records = drain_request_records(&mut receiver, "req-deadline");
+        assert_eq!(records.len(), 1);
+        let request = records[0].request.as_ref().unwrap();
+        assert_eq!(request.status.as_deref(), Some("error"));
+        assert_eq!(request.error_type.as_deref(), Some("response_timeout"));
+        assert!(!lifecycle::tracked("req-deadline"));
+    }
+
+    #[test]
+    fn batch_parent_without_trace_emits_no_synthetic_row() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        lifecycle::start_for_test("req-batch");
+        lifecycle::trace_built("req-batch-1");
+
+        lifecycle::request_finished(&finish("req-batch", "error", "unavailable"));
+
+        assert!(drain_request_records(&mut receiver, "req-batch").is_empty());
+        assert!(!lifecycle::tracked("req-batch"));
+    }
+
+    #[test]
+    fn non_generation_endpoint_errors_emit_no_row() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        lifecycle::start_for_test("req-embeddings-err");
+
+        lifecycle::request_finished(&finish_at(
+            "req-embeddings-err",
+            &"embeddings",
+            "error",
+            "validation",
+        ));
+
+        assert!(drain_request_records(&mut receiver, "req-embeddings-err").is_empty());
+        assert!(!lifecycle::tracked("req-embeddings-err"));
+    }
+
+    #[test]
+    fn cancellation_after_frontend_end_uses_frontend_outcome() {
+        BUS.init(4096);
+        let mut receiver = BUS.subscribe();
+        let request = preprocessed_request(SamplingOptions::default());
+        let tracker = Arc::new(RequestTracker::new());
+        let context = Context::new(());
+        let request_id = context.id().to_string();
+        lifecycle::start_for_test(&request_id);
+        let state =
+            build_request_end_trace_state_for_policy(&request, &Some(tracker), &context, 2, true)
+                .unwrap();
+
+        lifecycle::request_finished(&finish(&request_id, "cancelled", "cancelled"));
+        assert!(drain_request_records(&mut receiver, &request_id).is_empty());
+        assert!(lifecycle::tracked(&request_id));
+
+        context.context().kill();
+        drop(state);
+
+        let records = drain_request_records(&mut receiver, &request_id);
+        assert_eq!(records.len(), 1);
+        let request = records[0].request.as_ref().unwrap();
+        assert_eq!(request.status.as_deref(), Some("cancelled"));
+        assert_eq!(request.error_type.as_deref(), Some("cancelled"));
+        assert_eq!(request.endpoint.as_deref(), Some("chat_completions"));
+        assert!(!lifecycle::tracked(&request_id));
     }
 
     #[test]
     fn explicit_emit_followed_by_drop_emits_once() {
-        BUS.init(16);
+        BUS.init(4096);
         let mut receiver = BUS.subscribe();
         let (mut state, context) =
             request_end_state("req-emit-once", Arc::new(RequestTracker::new()));
@@ -499,7 +909,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_response_stream_reads_tracker_after_inner_drop() {
-        BUS.init(16);
+        BUS.init(4096);
         let mut receiver = BUS.subscribe();
         let tracker = Arc::new(RequestTracker::new());
         let dropped = Arc::new(AtomicBool::new(false));
@@ -514,7 +924,9 @@ mod tests {
 
         let record = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let record = receiver.recv().await.unwrap();
+                let Ok(record) = receiver.recv().await else {
+                    continue;
+                };
                 if record
                     .request
                     .as_ref()
@@ -533,7 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_context_emits_enriched_request_trace_row() {
-        BUS.init(16);
+        BUS.init(4096);
         let mut receiver = BUS.subscribe();
         let tracker = Arc::new(RequestTracker::new());
         let dropped = Arc::new(AtomicBool::new(false));
@@ -573,7 +985,9 @@ mod tests {
 
         let record = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let record = receiver.recv().await.unwrap();
+                let Ok(record) = receiver.recv().await else {
+                    continue;
+                };
                 if record
                     .request
                     .as_ref()
@@ -610,7 +1024,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_request_end_carries_x_request_id_and_model() {
-        BUS.init(16);
+        BUS.init(4096);
         let mut receiver = BUS.subscribe();
         let tracker = Arc::new(RequestTracker::new());
         let request = preprocessed_request(SamplingOptions::default());
@@ -668,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_does_not_bypass_request_trace_eligibility() {
+    fn agent_context_keeps_rows_without_replay() {
         let mut request = preprocessed_request(SamplingOptions {
             best_of: Some(2),
             ..Default::default()
@@ -683,8 +1097,15 @@ mod tests {
         let tracker = Some(Arc::new(RequestTracker::new()));
         let context = Context::new(());
 
-        let state = build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, true);
+        let state = build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, true)
+            .expect("agent rows are kept without replay");
 
-        assert!(state.is_none());
+        assert!(state.agent.is_some());
+        let request_state = state.request.as_ref().unwrap();
+        assert!(request_state.replay_metrics.is_none());
+        assert_eq!(
+            request_state.replay_omitted_reason,
+            Some(ReplayOmittedReason::BestOf)
+        );
     }
 }

@@ -648,10 +648,11 @@ pub(crate) async fn initialize_trace_sinks(
     drt: &dynamo_runtime::DistributedRuntime,
     engine_config: &EngineConfig,
 ) {
-    if let Err(e) =
-        dynamo_telemetry::request_trace::init_from_env_with_shutdown(drt.child_token()).await
-    {
-        tracing::warn!(error = %e, "Request trace initialization failed; continuing without trace sink");
+    match dynamo_telemetry::request_trace::init_from_env_with_shutdown(drt.child_token()).await {
+        Ok(()) => metrics_reg::install_request_trace_lifecycle_observer(),
+        Err(e) => {
+            tracing::warn!(error = %e, "Request trace initialization failed; continuing without trace sink");
+        }
     }
     if let Err(e) = dynamo_telemetry::request_trace::start_tool_event_ingest_from_policy(
         drt.clone(),

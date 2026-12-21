@@ -169,6 +169,10 @@ def _parse_dynamo_row(record: Dict[str, Any], location: str) -> Optional[TraceRo
     if not isinstance(request, dict):
         raise ValueError(f"request_end is missing request payload at {location}")
     replay = request.get("replay")
+    if replay is None or (
+        request.get("status") == "error" and request.get("output_tokens") == 0
+    ):
+        return None
     if not isinstance(replay, dict):
         raise ValueError(f"request payload is missing replay metrics at {location}")
     timestamp_source, timestamp_field = (

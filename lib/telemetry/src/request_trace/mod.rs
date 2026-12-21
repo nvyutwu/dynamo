@@ -4,6 +4,7 @@
 mod agent_context;
 pub mod config;
 mod integration;
+pub mod lifecycle;
 mod otel_sink;
 pub mod payload;
 pub mod payload_stream;
@@ -45,10 +46,11 @@ pub(crate) use record::{publish_tool_record, validate_tool_record};
 pub(crate) use replay::replay_metrics;
 pub use sink::{ActiveInput, TraceShutdownReport, shutdown_workers};
 pub use types::{
-    ChoiceFinishReasonMetadata, FinishReasonMetadata, RequestReplayMetrics,
-    RequestTraceEventSource, RequestTraceEventType, RequestTraceMetrics, RequestTracePayload,
-    RequestTraceRecord, RequestTraceRouterSelection, RequestTraceSchema, RequestTraceToolEvent,
-    RequestTraceToolEventIngress, RequestTraceToolStatus, RequestTraceWorkerInfo, ToolCallMetadata,
+    ChoiceFinishReasonMetadata, FinishReasonMetadata, ReplayOmittedReason, RequestReplayMetrics,
+    RequestTraceEventSource, RequestTraceEventType, RequestTraceMetrics, RequestTraceMultimodal,
+    RequestTracePayload, RequestTraceRecord, RequestTraceRouterSelection, RequestTraceSchema,
+    RequestTraceToolEvent, RequestTraceToolEventIngress, RequestTraceToolStatus,
+    RequestTraceWorkerInfo, ToolCallMetadata,
 };
 
 static BUS: TelemetryBus<RequestTraceRecord> = TelemetryBus::new();
