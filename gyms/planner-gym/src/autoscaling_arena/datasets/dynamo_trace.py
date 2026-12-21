@@ -83,6 +83,10 @@ def parse_trace_event(line: bytes, location: str) -> TraceEvent | None:
     request = event.get("request")
     if not isinstance(request, dict):
         raise ValueError(f"request_end is missing request payload at {location}")
+    if request.get("replay") is None or (
+        request.get("status") == "error" and request.get("output_tokens") == 0
+    ):
+        return None
     replay = request.get("replay")
     if not isinstance(replay, dict):
         raise ValueError(f"request payload is missing replay metrics at {location}")

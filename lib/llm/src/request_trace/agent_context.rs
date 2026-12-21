@@ -228,6 +228,11 @@ pub(crate) fn request_metrics(
             .and_then(|timing| timing.router_queue_depth.map(|v| v as u64)),
         worker,
         replay: None,
+        replay_omitted_reason: None,
+        multimodal: None,
+        endpoint: None,
+        status: None,
+        error_type: None,
         finish_reason_metadata: None,
         routing_decision: tracker.and_then(RequestTracker::routing_decision_trace),
     }

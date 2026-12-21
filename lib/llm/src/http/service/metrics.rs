@@ -2178,6 +2178,7 @@ impl InflightGuard {
             request_type = %request_type,
             "request received"
         );
+        crate::request_trace::lifecycle::request_started(&request_id);
 
         InflightGuard {
             metrics,
@@ -2348,6 +2349,18 @@ impl Drop for InflightGuard {
                     "request completed"
                 );
             }
+        }
+        if crate::request_trace::lifecycle::active() {
+            crate::request_trace::lifecycle::request_finished(
+                &crate::request_trace::lifecycle::RequestFinish {
+                    request_id: &self.request_id,
+                    model: &self.model,
+                    endpoint: &self.endpoint,
+                    status: completion.as_str(),
+                    error_type: self.error_type.as_str(),
+                    elapsed: Duration::from_secs_f64(duration),
+                },
+            );
         }
     }
 }
