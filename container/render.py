@@ -167,7 +167,7 @@ def validate_args(args):
                 "wheel_builder",
                 "base",
             ],
-            "cuda_version": ["13.0"],
+            "cuda_version": ["13.4"],
         },
         "triton": {
             "device": ["cuda"],
