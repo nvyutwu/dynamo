@@ -215,6 +215,8 @@ def slim_cyclonedx(doc: dict) -> dict:
     components = out.get("components", []) or []
     slimmed = []
     for c in components:
+        if c.get("type") == "file":
+            continue
         c_out = {k: v for k, v in c.items() if k not in ("properties", "hashes")}
         slimmed.append(c_out)
     # Own the component order rather than inheriting syft's. syft's intrinsic

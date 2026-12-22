@@ -196,6 +196,26 @@
       "from_image": "nvcr.io/nvidia/sglang-base-enterprise-nightly",
       "from_tag": "20261215-3b9eaf9",
       "platform": "linux/arm64"
+    },
+    {
+      "baseline_digest": "sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850",
+      "baseline_image": "lmsysorg/sglang",
+      "baseline_sbom": "sglang@a5e89fd8-amd64.cdx.json",
+      "baseline_tag": "v1.0.1",
+      "from_digest": "sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850",
+      "from_image": "lmsysorg/sglang",
+      "from_tag": "v1.0.1",
+      "platform": "linux/amd64"
+    },
+    {
+      "baseline_digest": "sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850",
+      "baseline_image": "lmsysorg/sglang",
+      "baseline_sbom": "sglang@a5e89fd8-arm64.cdx.json",
+      "baseline_tag": "v1.0.1",
+      "from_digest": "sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850",
+      "from_image": "lmsysorg/sglang",
+      "from_tag": "v1.0.1",
+      "platform": "linux/arm64"
     }
   ],
   "entry_schema": {
@@ -210,6 +230,6 @@
     "platform": "platform pinned for layer-prefix verification, e.g. linux/amd64"
   },
   "format": "CycloneDX 1.6 JSON, slim filter (drop properties/hashes/dependencies; keep evidence). Hard cap 5 MB per file.",
-  "generated_at": "2026-12-16T06:10:25+00:00",
+  "generated_at": "2026-12-22T19:44:25+00:00",
   "schema_version": 2
 }
