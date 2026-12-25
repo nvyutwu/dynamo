@@ -141,3 +141,18 @@ def test_non_qwen_video_model_does_not_publish_contract(
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("resize_result", "expected"),
+    [
+        ((1216, 4096), "legacy_ceil"),
+        ((1120, 3776), "round_ties_even"),
+        ((1088, 3744), "ceil_padded_volume"),
+        ((999, 999), None),
+    ],
+)
+def test_resolve_qwen_video_resize_mode(monkeypatch, resize_result, expected):
+    monkeypatch.setattr(video_routing, "qwen3_smart_resize", lambda **_: resize_result)
+
+    assert video_routing._resolve_qwen_video_resize_mode() == expected

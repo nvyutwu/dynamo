@@ -36,6 +36,8 @@ pub(crate) enum QwenVideoPlaceholderTarget {
 pub(crate) enum QwenVideoResizeMode {
     LegacyCeil,
     RoundTiesEven,
+    /// Transformers >=5.27: ceil temporal groups and scale by the padded volume.
+    CeilPaddedVolume,
 }
 
 /// How the worker hashes a block that intersects a video expansion but has no

@@ -406,7 +406,7 @@ impl Qwen3VideoRoutingSpec {
                 );
                 (height, width)
             }
-            QwenVideoResizeMode::RoundTiesEven => {
+            QwenVideoResizeMode::RoundTiesEven | QwenVideoResizeMode::CeilPaddedVolume => {
                 anyhow::ensure!(
                     num_frames >= self.temporal_patch_size,
                     "mm-routing: Qwen video frame count {num_frames} is smaller than temporal patch size {}",
@@ -433,7 +433,9 @@ impl Qwen3VideoRoutingSpec {
             (height as f64 / factor as f64).round_ties_even() as usize * factor;
         let mut resized_width = (width as f64 / factor as f64).round_ties_even() as usize * factor;
         let resize_frames = match self.resize_mode {
-            QwenVideoResizeMode::LegacyCeil => self.padded_frame_count(num_frames)?,
+            QwenVideoResizeMode::LegacyCeil | QwenVideoResizeMode::CeilPaddedVolume => {
+                self.padded_frame_count(num_frames)?
+            }
             // Resize rounds to the nearest temporal group; patchification pads upward.
             QwenVideoResizeMode::RoundTiesEven => {
                 ((num_frames as f64 / self.temporal_patch_size as f64).round_ties_even() as usize)
@@ -443,7 +445,11 @@ impl Qwen3VideoRoutingSpec {
         };
 
         let resized_volume = resize_frames as f64 * resized_height as f64 * resized_width as f64;
-        let source_volume = num_frames as f64 * height as f64 * width as f64;
+        let source_frames = match self.resize_mode {
+            QwenVideoResizeMode::CeilPaddedVolume => resize_frames,
+            QwenVideoResizeMode::LegacyCeil | QwenVideoResizeMode::RoundTiesEven => num_frames,
+        };
+        let source_volume = source_frames as f64 * height as f64 * width as f64;
         if resized_volume > self.video_max_pixels as f64 {
             let beta = (source_volume / self.video_max_pixels as f64).sqrt();
             resized_height =
@@ -1080,6 +1086,32 @@ mod tests {
             }
         }
 
+        let ceil_padded_volume_cases = [
+            (4, 426, 240, (2, 16, 26)),
+            (30, 1280, 720, (15, 42, 76)),
+            (5, 641, 359, (3, 22, 40)),
+            (2, 32, 32, (1, 4, 4)),
+            (31, 1920, 1080, (16, 40, 72)),
+            (32, 1920, 1080, (16, 40, 72)),
+            (3, 224, 224, (2, 14, 14)),
+        ];
+        let spec = production_geometry_spec(QwenVideoResizeMode::CeilPaddedVolume);
+        for (frame_count, width, height, expected) in ceil_padded_volume_cases {
+            let timestamps = vec![0.0; frame_count];
+            let input = VideoRoutingInput {
+                frame_count,
+                width,
+                height,
+                source_fps: 24.0,
+                sampled_timestamps: &timestamps,
+            };
+            assert_eq!(
+                spec.video_grid(&input).unwrap(),
+                expected,
+                "ceil_padded_volume geometry mismatch for {frame_count} frames at {width}x{height}"
+            );
+        }
+
         let timestamps = vec![0.0; 5];
         let odd_frame_input = VideoRoutingInput {
             frame_count: 5,
@@ -1100,6 +1132,12 @@ mod tests {
                 .unwrap(),
             (3, 70, 236)
         );
+        assert_eq!(
+            production_geometry_spec(QwenVideoResizeMode::CeilPaddedVolume)
+                .video_grid(&odd_frame_input)
+                .unwrap(),
+            (3, 68, 234)
+        );
     }
 
     #[test]
@@ -1115,6 +1153,11 @@ mod tests {
 
         assert!(
             production_geometry_spec(QwenVideoResizeMode::RoundTiesEven)
+                .video_grid(&input)
+                .is_err()
+        );
+        assert!(
+            production_geometry_spec(QwenVideoResizeMode::CeilPaddedVolume)
                 .video_grid(&input)
                 .is_err()
         );
