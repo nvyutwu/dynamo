@@ -642,11 +642,19 @@ RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,targe
     "${SYS_PYTHON}" -c "import importlib.util as u, sys; left=[m for m in ('cv2', 'av', 'decord', 'torchcodec') if u.find_spec(m)]; sys.exit('ERROR: still in system Python: ' + ', '.join(left) if left else 0)"; \
     if ! python3 -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('cv2') else 1)"; then \
         test -n "${OPENCV_VERSION}" || { echo "ERROR: no cv2 remains and no opencv-python-headless or opencv-python version metadata was found to rebuild it" >&2; exit 1; }; \
+        OPENCV_MAJOR="${OPENCV_VERSION%%.*}"; \
+        OPENCV_SPEC="opencv-python-headless==${OPENCV_VERSION}"; \
+        if ! "${SYS_PYTHON}" -m pip download --quiet --no-deps --no-binary :all: --dest /tmp/opencv-sdist "${OPENCV_SPEC}"; then \
+            # Some releases (e.g. 4.13.0.90, shipped by vLLM 0.36) publish wheels only.
+            OPENCV_SPEC="opencv-python-headless>=${OPENCV_VERSION},<$((OPENCV_MAJOR + 1))"; \
+            echo "WARNING: no sdist for opencv-python-headless==${OPENCV_VERSION}; rebuilding ${OPENCV_SPEC}" >&2; \
+        fi; \
+        rm -rf /tmp/opencv-sdist; \
         ENABLE_HEADLESS=1 ENABLE_CONTRIB=0 MAKEFLAGS="-j$(nproc)" \
         CMAKE_ARGS="-DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DVIDEOIO_ENABLE_PLUGINS=OFF -DWITH_1394=OFF -DWITH_V4L=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF -DENABLE_CCACHE=OFF" \
         "${SYS_PYTHON}" -m pip install \
             --build-constraint /tmp/constraints.opencv-build.txt \
-            --no-binary opencv-python-headless "opencv-python-headless==${OPENCV_VERSION}"; \
+            --no-binary opencv-python-headless "${OPENCV_SPEC}"; \
         rm -rf /root/.cache/pip; \
     fi; \
     python3 -c "import cv2; cv2.resize"; \
