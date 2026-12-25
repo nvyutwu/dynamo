@@ -394,7 +394,6 @@ class TestVllmRendererApi:
         expected_output_fields = (
             "request_id",
             "new_token_ids",
-            "new_logprobs",
             "new_prompt_logprobs_tensors",
             "pooling_output",
             "finish_reason",
@@ -412,6 +411,7 @@ class TestVllmRendererApi:
             "prompt_token_id_logprobs",
             "error",
             "watermarking",
+            "aux_objects",
         )
 
         if EngineCoreRequest.__module__ == "vllm_omni.engine":
