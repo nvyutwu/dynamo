@@ -108,23 +108,23 @@
       "platform": "linux/arm64"
     },
     {
-      "baseline_digest": "sha256:7da3387db86a89ab79ddc5225f2db9c881f0ae0e2e717f518670f3f94472b189",
+      "baseline_digest": "sha256:3b9ff0517e8062206f5f89d6b6122819ac32995dbf32c7a4f736da752fd09b10",
       "baseline_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "baseline_sbom": "release@7da3387d-amd64.cdx.json",
-      "baseline_tag": "1.4.0rc8",
-      "from_digest": "sha256:7da3387db86a89ab79ddc5225f2db9c881f0ae0e2e717f518670f3f94472b189",
+      "baseline_sbom": "release@3b9ff051-amd64.cdx.json",
+      "baseline_tag": "1.4.0rc9",
+      "from_digest": "sha256:3b9ff0517e8062206f5f89d6b6122819ac32995dbf32c7a4f736da752fd09b10",
       "from_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "from_tag": "1.4.0rc8",
+      "from_tag": "1.4.0rc9",
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:7da3387db86a89ab79ddc5225f2db9c881f0ae0e2e717f518670f3f94472b189",
+      "baseline_digest": "sha256:3b9ff0517e8062206f5f89d6b6122819ac32995dbf32c7a4f736da752fd09b10",
       "baseline_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "baseline_sbom": "release@7da3387d-arm64.cdx.json",
-      "baseline_tag": "1.4.0rc8",
-      "from_digest": "sha256:7da3387db86a89ab79ddc5225f2db9c881f0ae0e2e717f518670f3f94472b189",
+      "baseline_sbom": "release@3b9ff051-arm64.cdx.json",
+      "baseline_tag": "1.4.0rc9",
+      "from_digest": "sha256:3b9ff0517e8062206f5f89d6b6122819ac32995dbf32c7a4f736da752fd09b10",
       "from_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "from_tag": "1.4.0rc8",
+      "from_tag": "1.4.0rc9",
       "platform": "linux/arm64"
     },
     {
@@ -230,6 +230,6 @@
     "platform": "platform pinned for layer-prefix verification, e.g. linux/amd64"
   },
   "format": "CycloneDX 1.6 JSON, slim filter (drop properties/hashes/dependencies; keep evidence). Hard cap 5 MB per file.",
-  "generated_at": "2026-12-23T01:05:49+00:00",
+  "generated_at": "2026-12-30T15:31:37+00:00",
   "schema_version": 2
 }

@@ -956,8 +956,8 @@
     },
     {
       "author": "Amazon Web Services",
-      "bom-ref": "pkg:pypi/boto3@1.45.5?package-id=a92c9c37648260a9",
-      "cpe": "cpe:2.3:a:amazon_web_services_project:python-boto3:1.45.5:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/boto3@1.45.8?package-id=80fbcb7179acfbe5",
+      "cpe": "cpe:2.3:a:amazon_web_services_project:python-boto3:1.45.8:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -966,14 +966,14 @@
         }
       ],
       "name": "boto3",
-      "purl": "pkg:pypi/boto3@1.45.5",
+      "purl": "pkg:pypi/boto3@1.45.8",
       "type": "library",
-      "version": "1.45.5"
+      "version": "1.45.8"
     },
     {
       "author": "Amazon Web Services",
-      "bom-ref": "pkg:pypi/botocore@1.45.5?package-id=35028c7a1adbcc34",
-      "cpe": "cpe:2.3:a:amazon_web_services_project:python-botocore:1.45.5:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/botocore@1.45.8?package-id=ccc69ae56f0c00e5",
+      "cpe": "cpe:2.3:a:amazon_web_services_project:python-botocore:1.45.8:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -982,9 +982,9 @@
         }
       ],
       "name": "botocore",
-      "purl": "pkg:pypi/botocore@1.45.5",
+      "purl": "pkg:pypi/botocore@1.45.8",
       "type": "library",
-      "version": "1.45.5"
+      "version": "1.45.8"
     },
     {
       "bom-ref": "pkg:deb/ubuntu/bsdutils@1%3A2.39.3-9ubuntu6.6?arch=amd64&distro=ubuntu-24.04&package-id=1e5028cba8a6f142&upstream=util-linux%402.39.3-9ubuntu6.6",
@@ -1063,8 +1063,8 @@
     },
     {
       "author": "DefTruth, vipshop.com, etc.",
-      "bom-ref": "pkg:pypi/cache-dit@1.5.10?package-id=3ae0598345a919aa",
-      "cpe": "cpe:2.3:a:deftruth\\,_vipshop_com\\,_etc__project:python-cache-dit:1.5.10:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/cache-dit@1.5.11?package-id=38173d2807e98c97",
+      "cpe": "cpe:2.3:a:deftruth\\,_vipshop_com\\,_etc__project:python-cache-dit:1.5.11:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -1073,9 +1073,9 @@
         }
       ],
       "name": "cache-dit",
-      "purl": "pkg:pypi/cache-dit@1.5.10",
+      "purl": "pkg:pypi/cache-dit@1.5.11",
       "type": "library",
-      "version": "1.5.10"
+      "version": "1.5.11"
     },
     {
       "bom-ref": "029484c60bef2128",
@@ -2509,7 +2509,7 @@
       "version": "2.22.3"
     },
     {
-      "bom-ref": "pkg:generic/ffmpeg@9.0.2?package-id=18eb7017a26a111c",
+      "bom-ref": "pkg:generic/ffmpeg@9.0.2?package-id=83dc55d78e866258",
       "cpe": "cpe:2.3:a:ffmpeg:ffmpeg:9.0.2:*:*:*:*:*:*:*",
       "name": "ffmpeg",
       "purl": "pkg:generic/ffmpeg@9.0.2",
@@ -2517,7 +2517,7 @@
       "version": "9.0.2"
     },
     {
-      "bom-ref": "pkg:generic/ffmpeg@9.1?package-id=34cb3442c8cd3030",
+      "bom-ref": "pkg:generic/ffmpeg@9.1?package-id=e10c3c9039f7b59b",
       "cpe": "cpe:2.3:a:ffmpeg:ffmpeg:9.1:*:*:*:*:*:*:*",
       "name": "ffmpeg",
       "purl": "pkg:generic/ffmpeg@9.1",
@@ -6275,8 +6275,8 @@
     },
     {
       "author": "The plotly.py team",
-      "bom-ref": "pkg:npm/jupyterlab-plotly@7.2.0?package-id=6e35c5a9ec0d19b7",
-      "cpe": "cpe:2.3:a:jupyterlab-plotly:jupyterlab-plotly:7.2.0:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:npm/jupyterlab-plotly@7.3.0?package-id=2456d628bd4544c0",
+      "cpe": "cpe:2.3:a:jupyterlab-plotly:jupyterlab-plotly:7.3.0:*:*:*:*:*:*:*",
       "description": "The plotly Jupyter extension",
       "externalReferences": [
         {
@@ -6292,14 +6292,14 @@
         }
       ],
       "name": "jupyterlab-plotly",
-      "purl": "pkg:npm/jupyterlab-plotly@7.2.0",
+      "purl": "pkg:npm/jupyterlab-plotly@7.3.0",
       "type": "library",
-      "version": "7.2.0"
+      "version": "7.3.0"
     },
     {
       "author": "The plotly.py team",
-      "bom-ref": "pkg:npm/jupyterlab-plotly@7.2.0?package-id=cf0374ae8416f0f2",
-      "cpe": "cpe:2.3:a:jupyterlab-plotly:jupyterlab-plotly:7.2.0:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:npm/jupyterlab-plotly@7.3.0?package-id=7ccaf97bf7039c66",
+      "cpe": "cpe:2.3:a:jupyterlab-plotly:jupyterlab-plotly:7.3.0:*:*:*:*:*:*:*",
       "description": "The plotly Jupyter extension",
       "externalReferences": [
         {
@@ -6315,9 +6315,9 @@
         }
       ],
       "name": "jupyterlab-plotly",
-      "purl": "pkg:npm/jupyterlab-plotly@7.2.0",
+      "purl": "pkg:npm/jupyterlab-plotly@7.3.0",
       "type": "library",
-      "version": "7.2.0"
+      "version": "7.3.0"
     },
     {
       "author": "Jupyter Development Team <jupyter@googlegroups.com>",
@@ -6615,19 +6615,19 @@
       "version": "1.5.1"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/krb5-multidev@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=2c8b311d5747223d&upstream=krb5",
-      "cpe": "cpe:2.3:a:krb5-multidev:krb5-multidev:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/krb5-multidev@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=3dd941c3d63729e0&upstream=krb5",
+      "cpe": "cpe:2.3:a:krb5-multidev:krb5-multidev:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "krb5-multidev",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/krb5-multidev@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/krb5-multidev@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
       "author": "Erez Shinan <erezshin@gmail.com>",
@@ -7031,79 +7031,79 @@
       "version": "1.0.8-5.1ubuntu0.1"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&package-id=8df75195fead2778&upstream=glibc",
-      "cpe": "cpe:2.3:a:libc-bin:libc-bin:2.39-0ubuntu8.13:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&package-id=85eaa657577d3ec4&upstream=glibc",
+      "cpe": "cpe:2.3:a:libc-bin:libc-bin:2.39-0ubuntu8.14:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.13?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.14?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libc-bin",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
+      "purl": "pkg:deb/ubuntu/libc-bin@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
       "type": "library",
-      "version": "2.39-0ubuntu8.13"
+      "version": "2.39-0ubuntu8.14"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libc-dev-bin@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&package-id=842a63fddb183314&upstream=glibc",
-      "cpe": "cpe:2.3:a:libc-dev-bin:libc-dev-bin:2.39-0ubuntu8.13:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libc-dev-bin@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&package-id=98951decc9b643ce&upstream=glibc",
+      "cpe": "cpe:2.3:a:libc-dev-bin:libc-dev-bin:2.39-0ubuntu8.14:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.13?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.14?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libc-dev-bin",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libc-dev-bin@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
+      "purl": "pkg:deb/ubuntu/libc-dev-bin@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
       "type": "library",
-      "version": "2.39-0ubuntu8.13"
+      "version": "2.39-0ubuntu8.14"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&package-id=d56595427d0fb424&upstream=glibc",
-      "cpe": "cpe:2.3:a:libc6:libc6:2.39-0ubuntu8.13:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&package-id=136d9335809aded3&upstream=glibc",
+      "cpe": "cpe:2.3:a:libc6:libc6:2.39-0ubuntu8.14:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.13?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.14?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libc6",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
+      "purl": "pkg:deb/ubuntu/libc6@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
       "type": "library",
-      "version": "2.39-0ubuntu8.13"
+      "version": "2.39-0ubuntu8.14"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libc6-dev@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&package-id=f1fc1c7241dc8913&upstream=glibc",
-      "cpe": "cpe:2.3:a:libc6-dev:libc6-dev:2.39-0ubuntu8.13:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libc6-dev@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&package-id=35c34256449ae6c3&upstream=glibc",
+      "cpe": "cpe:2.3:a:libc6-dev:libc6-dev:2.39-0ubuntu8.14:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.13?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.14?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libc6-dev",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libc6-dev@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
+      "purl": "pkg:deb/ubuntu/libc6-dev@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
       "type": "library",
-      "version": "2.39-0ubuntu8.13"
+      "version": "2.39-0ubuntu8.14"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libc6-i386@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&package-id=f19e2486334a6bd4&upstream=glibc",
-      "cpe": "cpe:2.3:a:libc6-i386:libc6-i386:2.39-0ubuntu8.13:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libc6-i386@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&package-id=41567c3dae9ccfdc&upstream=glibc",
+      "cpe": "cpe:2.3:a:libc6-i386:libc6-i386:2.39-0ubuntu8.14:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.13?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/glibc@2.39-0ubuntu8.14?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libc6-i386",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libc6-i386@2.39-0ubuntu8.13?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
+      "purl": "pkg:deb/ubuntu/libc6-i386@2.39-0ubuntu8.14?arch=amd64&distro=ubuntu-24.04&upstream=glibc",
       "type": "library",
-      "version": "2.39-0ubuntu8.13"
+      "version": "2.39-0ubuntu8.14"
     },
     {
       "bom-ref": "pkg:deb/ubuntu/libcairo2@1.18.0-3build1?arch=amd64&distro=ubuntu-24.04&package-id=5b968bd880a56387&upstream=cairo",
@@ -8617,34 +8617,34 @@
       "version": "1.0.22-1build1"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=c169fdd0759253a6&upstream=krb5",
-      "cpe": "cpe:2.3:a:libgssapi-krb5-2:libgssapi-krb5-2:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=89901788252fad0c&upstream=krb5",
+      "cpe": "cpe:2.3:a:libgssapi-krb5-2:libgssapi-krb5-2:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libgssapi-krb5-2",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libgssrpc4t64@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=7d9185f86b231bf2&upstream=krb5",
-      "cpe": "cpe:2.3:a:libgssrpc4t64:libgssrpc4t64:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libgssrpc4t64@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=9859cec274cd08e8&upstream=krb5",
+      "cpe": "cpe:2.3:a:libgssrpc4t64:libgssrpc4t64:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libgssrpc4t64",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libgssrpc4t64@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libgssrpc4t64@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
       "bom-ref": "pkg:deb/ubuntu/libgts-0.7-5t64@0.7.6%2Bdarcs121130-5.2build1?arch=amd64&distro=ubuntu-24.04&package-id=c5d19152a342541a&upstream=gts",
@@ -8707,34 +8707,34 @@
       "version": "8.3.0-2ubuntu0.1"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libheif-plugin-aomdec@1.17.6-1ubuntu4.11?arch=amd64&distro=ubuntu-24.04&package-id=1dae395bfbc46560&upstream=libheif",
-      "cpe": "cpe:2.3:a:libheif-plugin-aomdec:libheif-plugin-aomdec:1.17.6-1ubuntu4.11:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libheif-plugin-aomdec@1.17.6-1ubuntu4.12?arch=amd64&distro=ubuntu-24.04&package-id=25e5b89b895fec68&upstream=libheif",
+      "cpe": "cpe:2.3:a:libheif-plugin-aomdec:libheif-plugin-aomdec:1.17.6-1ubuntu4.12:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/libheif@1.17.6-1ubuntu4.11?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/libheif@1.17.6-1ubuntu4.12?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libheif-plugin-aomdec",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libheif-plugin-aomdec@1.17.6-1ubuntu4.11?arch=amd64&distro=ubuntu-24.04&upstream=libheif",
+      "purl": "pkg:deb/ubuntu/libheif-plugin-aomdec@1.17.6-1ubuntu4.12?arch=amd64&distro=ubuntu-24.04&upstream=libheif",
       "type": "library",
-      "version": "1.17.6-1ubuntu4.11"
+      "version": "1.17.6-1ubuntu4.12"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libheif1@1.17.6-1ubuntu4.11?arch=amd64&distro=ubuntu-24.04&package-id=ad33fcdcfb2306c6&upstream=libheif",
-      "cpe": "cpe:2.3:a:libheif1:libheif1:1.17.6-1ubuntu4.11:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libheif1@1.17.6-1ubuntu4.12?arch=amd64&distro=ubuntu-24.04&package-id=3e0ebabec3c0b4ee&upstream=libheif",
+      "cpe": "cpe:2.3:a:libheif1:libheif1:1.17.6-1ubuntu4.12:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/libheif@1.17.6-1ubuntu4.11?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/libheif@1.17.6-1ubuntu4.12?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libheif1",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libheif1@1.17.6-1ubuntu4.11?arch=amd64&distro=ubuntu-24.04&upstream=libheif",
+      "purl": "pkg:deb/ubuntu/libheif1@1.17.6-1ubuntu4.12?arch=amd64&distro=ubuntu-24.04&upstream=libheif",
       "type": "library",
-      "version": "1.17.6-1ubuntu4.11"
+      "version": "1.17.6-1ubuntu4.12"
     },
     {
       "bom-ref": "pkg:deb/ubuntu/libhiredis1.1.0@1.2.0-6ubuntu3?arch=amd64&distro=ubuntu-24.04&package-id=54fd40cd52f48ff8&upstream=hiredis",
@@ -9082,64 +9082,64 @@
       "version": "1.13.4~dfsg+~1.11.4-3"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=00b53ea0a1e99f11&upstream=krb5",
-      "cpe": "cpe:2.3:a:libk5crypto3:libk5crypto3:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=8a67f469aaab54a7&upstream=krb5",
+      "cpe": "cpe:2.3:a:libk5crypto3:libk5crypto3:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libk5crypto3",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libk5crypto3@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libkadm5clnt-mit12@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=51c2dde30bdcb43c&upstream=krb5",
-      "cpe": "cpe:2.3:a:libkadm5clnt-mit12:libkadm5clnt-mit12:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libkadm5clnt-mit12@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=2798378afa3e1957&upstream=krb5",
+      "cpe": "cpe:2.3:a:libkadm5clnt-mit12:libkadm5clnt-mit12:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libkadm5clnt-mit12",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libkadm5clnt-mit12@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libkadm5clnt-mit12@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libkadm5srv-mit12@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=dd4894399fb8a4b9&upstream=krb5",
-      "cpe": "cpe:2.3:a:libkadm5srv-mit12:libkadm5srv-mit12:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libkadm5srv-mit12@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=7d32ec8c66f7d051&upstream=krb5",
+      "cpe": "cpe:2.3:a:libkadm5srv-mit12:libkadm5srv-mit12:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libkadm5srv-mit12",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libkadm5srv-mit12@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libkadm5srv-mit12@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libkdb5-10t64@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=dac07f56cca5dc08&upstream=krb5",
-      "cpe": "cpe:2.3:a:libkdb5-10t64:libkdb5-10t64:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libkdb5-10t64@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=e3c36f0d02b67e93&upstream=krb5",
+      "cpe": "cpe:2.3:a:libkdb5-10t64:libkdb5-10t64:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libkdb5-10t64",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libkdb5-10t64@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libkdb5-10t64@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
       "bom-ref": "pkg:deb/ubuntu/libkeyutils1@1.6.3-3build1?arch=amd64&distro=ubuntu-24.04&package-id=f5851ddfb9f0a4e8&upstream=keyutils",
@@ -9172,49 +9172,49 @@
       "version": "31+20240202-2ubuntu7.2"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=cc5ee37407e4989c&upstream=krb5",
-      "cpe": "cpe:2.3:a:libkrb5-3:libkrb5-3:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=6dbe2866c04382c4&upstream=krb5",
+      "cpe": "cpe:2.3:a:libkrb5-3:libkrb5-3:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libkrb5-3",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libkrb5-3@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libkrb5-dev@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=022f259ce5df2cc3&upstream=krb5",
-      "cpe": "cpe:2.3:a:libkrb5-dev:libkrb5-dev:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libkrb5-dev@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=5088b9cdb69b40d0&upstream=krb5",
+      "cpe": "cpe:2.3:a:libkrb5-dev:libkrb5-dev:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libkrb5-dev",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libkrb5-dev@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libkrb5-dev@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
-      "bom-ref": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&package-id=aad8dc3d5d4f6462&upstream=krb5",
-      "cpe": "cpe:2.3:a:libkrb5support0:libkrb5support0:1.20.1-6ubuntu2.12:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&package-id=bee45a837fddc880&upstream=krb5",
+      "cpe": "cpe:2.3:a:libkrb5support0:libkrb5support0:1.20.1-6ubuntu2.13:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "source-distribution",
-          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.12?arch=source&distro=ubuntu-24.04"
+          "url": "pkg:deb/ubuntu/krb5@1.20.1-6ubuntu2.13?arch=source&distro=ubuntu-24.04"
         }
       ],
       "name": "libkrb5support0",
       "publisher": "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
-      "purl": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.12?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
+      "purl": "pkg:deb/ubuntu/libkrb5support0@1.20.1-6ubuntu2.13?arch=amd64&distro=ubuntu-24.04&upstream=krb5",
       "type": "library",
-      "version": "1.20.1-6ubuntu2.12"
+      "version": "1.20.1-6ubuntu2.13"
     },
     {
       "bom-ref": "pkg:deb/ubuntu/libksba8@1.6.6-1build1?arch=amd64&distro=ubuntu-24.04&package-id=38b42bd0f5543013&upstream=libksba",
@@ -12232,8 +12232,8 @@
     },
     {
       "author": "Jussi Pakkanen <jpakkane@gmail.com>",
-      "bom-ref": "pkg:pypi/meson@1.12.1?package-id=4cf933f6434e2708",
-      "cpe": "cpe:2.3:a:jussi_pakkanen_project:python-meson:1.12.1:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/meson@1.13.1?package-id=3c16f567a0b8eaea",
+      "cpe": "cpe:2.3:a:jussi_pakkanen_project:python-meson:1.13.1:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -12242,9 +12242,9 @@
         }
       ],
       "name": "meson",
-      "purl": "pkg:pypi/meson@1.12.1",
+      "purl": "pkg:pypi/meson@1.13.1",
       "type": "library",
-      "version": "1.12.1"
+      "version": "1.13.1"
     },
     {
       "bom-ref": "66c69153492ac80a",
@@ -12465,12 +12465,12 @@
     },
     {
       "author": "Lisandro Dalcin <dalcinl@gmail.com>",
-      "bom-ref": "pkg:pypi/mpi4py@3.1.5?package-id=a9a5f8c92572f0f5",
+      "bom-ref": "pkg:pypi/mpi4py@3.1.5?package-id=7534362141e0ffce",
       "cpe": "cpe:2.3:a:lisandro_dalcin_project:python-mpi4py:3.1.5:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "file:///tmp/tmp.bJiS3n3Nwi/mpi4py-3.1.5"
+          "url": "file:///tmp/tmp.wkKitKYQYA/mpi4py-3.1.5"
         }
       ],
       "licenses": [
@@ -14113,8 +14113,8 @@
     },
     {
       "author": "Chris P <chris@plot.ly>",
-      "bom-ref": "pkg:pypi/plotly@7.2.0?package-id=9c518f5475ff5f2c",
-      "cpe": "cpe:2.3:a:chris_p_\\<chris_project:python-plotly:7.2.0:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/plotly@7.3.0?package-id=87303120cf504d29",
+      "cpe": "cpe:2.3:a:chris_p_\\<chris_project:python-plotly:7.3.0:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -14123,9 +14123,9 @@
         }
       ],
       "name": "plotly",
-      "purl": "pkg:pypi/plotly@7.2.0",
+      "purl": "pkg:pypi/plotly@7.3.0",
       "type": "library",
-      "version": "7.2.0"
+      "version": "7.3.0"
     },
     {
       "author": "NVIDIA <svc_tensorrt@nvidia.com>",
@@ -14580,8 +14580,8 @@
     },
     {
       "author": "Georg Brandl <georg@python.org>",
-      "bom-ref": "pkg:pypi/pygments@2.21.0?package-id=c94b7fdcd3c9c72a",
-      "cpe": "cpe:2.3:a:georg_brandl_\\<georg_project:python-pygments:2.21.0:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/pygments@2.21.1?package-id=cec6c6acc0a51bb1",
+      "cpe": "cpe:2.3:a:georg_brandl_\\<georg_project:python-pygments:2.21.1:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -14590,9 +14590,9 @@
         }
       ],
       "name": "pygments",
-      "purl": "pkg:pypi/pygments@2.21.0",
+      "purl": "pkg:pypi/pygments@2.21.1",
       "type": "library",
-      "version": "2.21.0"
+      "version": "2.21.1"
     },
     {
       "author": "Jose Padilla <hello@jpadilla.com>",
@@ -15412,8 +15412,8 @@
     },
     {
       "author": "Amazon Web Services <kyknapp1@gmail.com>",
-      "bom-ref": "pkg:pypi/s3transfer@0.19.4?package-id=eb20d22cde7f87d5",
-      "cpe": "cpe:2.3:a:amazon_web_services_project:python-s3transfer:0.19.4:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/s3transfer@0.19.5?package-id=d694b25bc9adb305",
+      "cpe": "cpe:2.3:a:amazon_web_services_project:python-s3transfer:0.19.5:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -15422,9 +15422,9 @@
         }
       ],
       "name": "s3transfer",
-      "purl": "pkg:pypi/s3transfer@0.19.4",
+      "purl": "pkg:pypi/s3transfer@0.19.5",
       "type": "library",
-      "version": "0.19.4"
+      "version": "0.19.5"
     },
     {
       "author": "Nicolas Patry <patry.nicolas@protonmail.com>, Luc Georges <luc@huggingface.co>, Dani\u00ebl De Kok <daniel.dekok@huggingface.co>",
@@ -15723,8 +15723,8 @@
     },
     {
       "author": "sysid <sysid@gmx.de>",
-      "bom-ref": "pkg:pypi/sse-starlette@4.0.1?package-id=594bb2f5fcd795d2",
-      "cpe": "cpe:2.3:a:python-sse-starlette:python-sse-starlette:4.0.1:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/sse-starlette@4.0.4?package-id=e37b6607fcafb438",
+      "cpe": "cpe:2.3:a:python-sse-starlette:python-sse-starlette:4.0.4:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -15733,9 +15733,9 @@
         }
       ],
       "name": "sse-starlette",
-      "purl": "pkg:pypi/sse-starlette@4.0.1",
+      "purl": "pkg:pypi/sse-starlette@4.0.4",
       "type": "library",
-      "version": "4.0.1"
+      "version": "4.0.4"
     },
     {
       "author": "Alex Hall <alex.mojaki@gmail.com>",
@@ -15966,12 +15966,12 @@
     },
     {
       "author": "NVIDIA Corporation",
-      "bom-ref": "pkg:pypi/tensorrt-llm@1.4.0rc8?package-id=9fafc29b3d0fc057",
-      "cpe": "cpe:2.3:a:nvidia_corporation_project:python-tensorrt-llm:1.4.0rc8:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/tensorrt-llm@1.4.0rc9?package-id=153f3cd0d97e6f5f",
+      "cpe": "cpe:2.3:a:nvidia_corporation_project:python-tensorrt-llm:1.4.0rc9:*:*:*:*:*:*:*",
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "file:///tmp/wheel/tensorrt_llm-1.4.0rc8-cp312-cp312-manylinux_2_39_x86_64.whl"
+          "url": "file:///tmp/wheel/tensorrt_llm-1.4.0rc9-cp312-cp312-manylinux_2_39_x86_64.whl"
         }
       ],
       "licenses": [
@@ -15982,9 +15982,9 @@
         }
       ],
       "name": "tensorrt-llm",
-      "purl": "pkg:pypi/tensorrt-llm@1.4.0rc8",
+      "purl": "pkg:pypi/tensorrt-llm@1.4.0rc9",
       "type": "library",
-      "version": "1.4.0rc8"
+      "version": "1.4.0rc9"
     },
     {
       "author": "Jupyter Development Team <jupyter@googlegroups.com>",
@@ -16422,8 +16422,8 @@
       "version": "0.10.5"
     },
     {
-      "bom-ref": "pkg:pypi/turbohtml@1.17.5?package-id=e9b33f77354593a1",
-      "cpe": "cpe:2.3:a:python-turbohtml:python-turbohtml:1.17.5:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/turbohtml@1.18.2?package-id=778cc21138ad9d58",
+      "cpe": "cpe:2.3:a:python-turbohtml:python-turbohtml:1.18.2:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -16432,9 +16432,9 @@
         }
       ],
       "name": "turbohtml",
-      "purl": "pkg:pypi/turbohtml@1.17.5",
+      "purl": "pkg:pypi/turbohtml@1.18.2",
       "type": "library",
-      "version": "1.17.5"
+      "version": "1.18.2"
     },
     {
       "author": "Alex Gr\u00f6nholm <alex.gronholm@nextday.fi>",
@@ -16454,8 +16454,8 @@
     },
     {
       "author": "Sebasti\u00e1n Ram\u00edrez <tiangolo@gmail.com>",
-      "bom-ref": "pkg:pypi/typer@0.29.5?package-id=554937eb7b16cb8a",
-      "cpe": "cpe:2.3:a:python-typer:python-typer:0.29.5:*:*:*:*:*:*:*",
+      "bom-ref": "pkg:pypi/typer@0.30.1?package-id=6e9574925c10575d",
+      "cpe": "cpe:2.3:a:python-typer:python-typer:0.30.1:*:*:*:*:*:*:*",
       "licenses": [
         {
           "license": {
@@ -16464,9 +16464,9 @@
         }
       ],
       "name": "typer",
-      "purl": "pkg:pypi/typer@0.29.5",
+      "purl": "pkg:pypi/typer@0.30.1",
       "type": "library",
-      "version": "0.29.5"
+      "version": "0.30.1"
     },
     {
       "author": "\"Guido van Rossum, Jukka Lehtosalo, \u0141ukasz Langa, Michael Lee\" <levkivskyi@gmail.com>",
@@ -17059,10 +17059,10 @@
   ],
   "metadata": {
     "component": {
-      "bom-ref": "59bfd770107accdd",
+      "bom-ref": "46e69dedd1531753",
       "name": "nvcr.io/nvidia/tensorrt-llm/release",
       "type": "container",
-      "version": "1.4.0rc8"
+      "version": "1.4.0rc9"
     },
     "properties": [
       {
@@ -17163,7 +17163,7 @@
       },
       {
         "name": "syft:image:labels:com.nvidia.trtllm.bolt-profiles-ref",
-        "value": "cb858822c623aea4f75d37538db774929dcfef0c"
+        "value": "6d026c79ef1e80044722df2bb2176a1aa7242280"
       },
       {
         "name": "syft:image:labels:com.nvidia.volumes.needed",
@@ -17185,7 +17185,7 @@
       ]
     }
   },
-  "serialNumber": "urn:uuid:e0fde097-8819-539d-bd38-bfacc50f5972",
+  "serialNumber": "urn:uuid:ab9db613-3e60-5edb-941a-9778ae673516",
   "specVersion": "1.7",
   "version": 1
 }
