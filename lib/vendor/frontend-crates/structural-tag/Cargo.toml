@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-structural-tag"
+version = "0.1.3"
+edition = "2024"
+license = "Apache-2.0"
+description = "Shared native Kimi grammars for Dynamo guided decoding"
+repository = "https://github.com/ai-dynamo/frontend-crates.git"
+autobins = false
+autotests = false
+autobenches = false
+autoexamples = false
+publish = false
+
+[dependencies]
+anyhow = { version = "1" }
+regex = { version = "1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+jsonschema = { version = "0.64", default-features = false }

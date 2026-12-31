@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-renderer"
+version = "10.7.1"
+edition = "2024"
+description = "Standalone OpenAI chat-template / prompt formatting (HF chat_template via minijinja)."
+authors = ["NVIDIA Inc. <sw-dl-dynamo@nvidia.com>"]
+license = "Apache-2.0"
+homepage = "https://github.com/ai-dynamo/frontend-crates"
+repository = "https://github.com/ai-dynamo/frontend-crates.git"
+keywords = ["llm", "chat-template", "prompt", "jinja", "inference"]
+autobins = false
+autotests = false
+autobenches = false
+autoexamples = false
+publish = false
+
+[dependencies]
+dynamo-protocols = { version = "10.0.2" }
+dynamo-tokenizers = { version = "4.3.2" }
+aho-corasick = { version = "1" }
+anyhow = { version = "1" }
+chrono = { version = "0.4", default-features = false, features = ["alloc", "std", "clock", "now", "serde"] }
+either = { version = "1.13", features = ["serde"] }
+memchr = { version = "2" }
+serde = { version = "1" }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+tracing = { version = "0.1" }
+minijinja = { version = "2.24.0", features = ["loader", "loop_controls"] }
+minijinja-contrib = { version = "2.24.0", features = ["pycompat"] }

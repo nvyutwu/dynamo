@@ -1,0 +1,1505 @@
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use super::effort::EffortTemplate;
+use super::minimax_m2::{adapt_minimax_m2_thinking_template_source, is_minimax_m2_template_source};
+use super::tokcfg::{
+    ChatTemplate, fromjson, python_formatter, python_methods, python_string, python_trim,
+    raise_exception, strftime_now, tojson,
+};
+use super::{
+    ChatTemplateContentFormat, ContextMixins, DeveloperFallback, HfTokenizerConfigJsonFormatter,
+    JinjaEnvironment, SystemNormalization,
+};
+use either::Either;
+use minijinja::{Environment, Value, context};
+use serde_json::json;
+
+/// Renders the `default` template with the given `messages` and
+/// `add_generation_prompt=false`, returning the output (empty string on any
+/// error). Shared probe used by the load-time template-capability detectors
+/// (`detect_content_array_usage`, `detect_passthrough_template`).
+fn render_default_probe(env: &Environment, messages: serde_json::Value) -> String {
+    let ctx = context! {
+        messages => messages,
+        add_generation_prompt => false,
+    };
+    env.get_template("default")
+        .and_then(|t| t.render(&ctx))
+        .unwrap_or_default()
+}
+
+/// Passed to probe renders so a template that appends them doesn't raise for a
+/// missing token, which would read as a message-shape rejection.
+struct ProbeTokens {
+    bos: Option<String>,
+    eos: Option<String>,
+    unk: Option<String>,
+}
+
+/// Unlike [`render_default_probe`], surfaces the error: a template's
+/// `raise_exception` is the signal that it rejects this message shape.
+fn probe_template_raises(
+    env: &Environment,
+    template_name: &str,
+    messages: serde_json::Value,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+) -> bool {
+    render_template_probe(env, template_name, messages, tools, tok)
+        .is_some_and(|result| result.is_err())
+}
+
+fn render_template_probe(
+    env: &Environment,
+    template_name: &str,
+    messages: serde_json::Value,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+) -> Option<Result<String, minijinja::Error>> {
+    let ctx = context! {
+        messages => messages,
+        add_generation_prompt => false,
+        tools => tools,
+        bos_token => tok.bos,
+        eos_token => tok.eos,
+        unk_token => tok.unk,
+    };
+    env.get_template(template_name)
+        .ok()
+        .map(|template| template.render(&ctx))
+}
+
+/// Look for templates that read inline `<think>` blocks as a fallback for
+/// absent reasoning, including templates that treat an empty string as explicit.
+fn preserves_think_literals_with_reasoning(
+    env: &Environment,
+    template_name: &str,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+) -> bool {
+    const CONTENT: &str = "dynamo_prefix<think>dynamo_inline</think>dynamo_answer";
+    let render = |reasoning: Option<&str>| {
+        let mut assistant = json!({"role": "assistant", "content": CONTENT});
+        if let Some(reasoning) = reasoning {
+            assistant["reasoning_content"] = json!(reasoning);
+        }
+        let messages = json!([
+            {"role": "user", "content": "u"},
+            assistant,
+            {"role": "user", "content": "v"}
+        ]);
+        render_template_probe(env, template_name, messages, tools, tok)?.ok()
+    };
+    let keeps_content = |reasoning: &str| {
+        let expected = format!("<think>{reasoning}</think>{CONTENT}");
+        render(Some(reasoning)).is_some_and(|prompt| prompt.contains(&expected))
+    };
+    keeps_content("dynamo_separate")
+        && keeps_content("")
+        && render(None).is_some_and(|prompt| {
+            prompt.contains("<think>dynamo_inline</think>dynamo_answer")
+                && !prompt.contains(CONTENT)
+        })
+}
+
+/// Detects which message shapes agent clients send that this template rejects,
+/// so `render` applies only the rewrites this template needs.
+///
+/// The non-leading `system` restriction takes two probes because strict families
+/// disagree on where they enforce it: Gemma-3 accepts `[system, user, system]`
+/// but rejects the same turn after an assistant reply.
+fn detect_system_normalization(
+    env: &Environment,
+    template_name: &str,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+) -> SystemNormalization {
+    let sys = |c: &str| json!({"role": "system", "content": c});
+    let usr = |c: &str| json!({"role": "user", "content": c});
+    let asst = |c: &str| json!({"role": "assistant", "content": c});
+
+    // A template that can't render even this isn't rejecting shape, it's broken.
+    let baseline_ok =
+        !probe_template_raises(env, template_name, json!([sys("s"), usr("u")]), tools, tok);
+    if !baseline_ok {
+        return SystemNormalization::default();
+    }
+    let nonleading_system = probe_template_raises(
+        env,
+        template_name,
+        json!([sys("s0"), usr("u"), sys("s1")]),
+        tools,
+        tok,
+    );
+    let mid_after_assistant = probe_template_raises(
+        env,
+        template_name,
+        json!([sys("s0"), usr("u"), asst("a"), sys("s1"), usr("u2")]),
+        tools,
+        tok,
+    );
+    let consecutive_users = probe_template_raises(
+        env,
+        template_name,
+        json!([sys("s"), usr("u0"), usr("u1")]),
+        tools,
+        tok,
+    );
+    SystemNormalization {
+        fallback_developer: DeveloperFallback::Preserve,
+        fallback_developer_in_history: DeveloperFallback::Preserve,
+        demote_nonleading_system: nonleading_system || mid_after_assistant,
+        coalesce_consecutive_users: consecutive_users,
+    }
+}
+
+/// Probe the representation actually used for rendering. An array-only
+/// template rejecting strings is not evidence that it rejects a message role.
+fn detect_developer_fallback(
+    env: &Environment,
+    template_name: &str,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+    requires_content_arrays: bool,
+    native_text_array_roles: &[&str],
+    in_history: bool,
+) -> DeveloperFallback {
+    // Digits survive common case and escaping filters.
+    const PROBE: &str = "57296048310762";
+    let message = |role: &str, text: &str| {
+        let content = if requires_content_arrays || native_text_array_roles.contains(&role) {
+            json!([{"type": "text", "text": text}])
+        } else {
+            json!(text)
+        };
+        json!({"role": role, "content": content})
+    };
+    let render = |messages| render_template_probe(env, template_name, messages, tools, tok);
+    let Some(Ok(system)) = render(json!([message("system", PROBE), message("user", "user")]))
+    else {
+        return DeveloperFallback::Preserve;
+    };
+    let developer_messages = if in_history {
+        json!([
+            message("user", "first"),
+            message("assistant", "reply"),
+            message("developer", PROBE),
+            message("user", "second")
+        ])
+    } else {
+        json!([message("developer", PROBE), message("user", "user")])
+    };
+    match render(developer_messages) {
+        Some(Err(_)) => DeveloperFallback::Consolidate,
+        Some(Ok(developer)) if system.contains(PROBE) && !developer.contains(PROBE) => {
+            // Keep the original position when the template actually renders a late system turn.
+            let late_system = render(json!([
+                message("system", "instructions"),
+                message("user", "first"),
+                message("assistant", "reply"),
+                message("system", PROBE),
+                message("user", "second")
+            ]));
+            if late_system.is_some_and(|result| result.is_ok_and(|text| text.contains(PROBE))) {
+                DeveloperFallback::RewriteInPlace
+            } else {
+                DeveloperFallback::Consolidate
+            }
+        }
+        _ => DeveloperFallback::Preserve,
+    }
+}
+
+/// Detects whether a template renders JSON-string `tool_calls[].function.arguments`
+/// itself, so `render` should pass them through unparsed.
+///
+/// Templates that branch on `arguments is string` (Qwen3, Hermes) print the
+/// string verbatim; pre-parsing it would send them down their `tojson` branch and
+/// break byte-level append-only across tool-use turns. But some templates use the
+/// same test only to reject strings (unsloth's Qwen3.8 template raises unless the
+/// arguments are a mapping), so the text match alone would hand them strings they
+/// can't render and fail every request with a tool call in its history. Confirm
+/// by rendering one historical tool call with string arguments.
+fn detect_tool_calls_arguments_string(
+    env: &Environment,
+    template_name: &str,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+) -> bool {
+    let Ok(template) = env.get_template(template_name) else {
+        return false;
+    };
+    if !template.source().contains("arguments is string") {
+        return false;
+    }
+    let arguments = r#"{"probe": "value"}"#;
+    let ctx = context! {
+        messages => json!([
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_probe",
+                "type": "function",
+                "function": {"name": "probe", "arguments": arguments}
+            }]},
+            {"role": "tool", "tool_call_id": "call_probe", "content": "r"}
+        ]),
+        add_generation_prompt => true,
+        tools => tools,
+        bos_token => tok.bos,
+        eos_token => tok.eos,
+        unk_token => tok.unk,
+    };
+    template
+        .render(&ctx)
+        .is_ok_and(|rendered| rendered.contains(arguments))
+}
+
+/// Detects whether a template renders a string `reasoning_content` but not the
+/// segment array (`segments[i]` precedes `tool_calls[i]`) that interleaved
+/// reasoning arrives as, so `render` should join the segments first.
+///
+/// MiniMax-M2 and Qwen3 read `reasoning_content` only when it `is string` and
+/// otherwise render an empty think block; a template that prints the field
+/// as-is would emit the array's repr. The control-char sentinels survive
+/// neither, while a template that reads the segments emits at least one.
+/// `arguments_string` matches the tool-call arguments shape `render` sends.
+fn detect_reasoning_string_requirement(
+    env: &Environment,
+    template_name: &str,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+    arguments_string: bool,
+) -> bool {
+    const FIRST: &str = "\u{1}dynamo_reasoning_probe_first\u{1}";
+    const LAST: &str = "\u{1}dynamo_reasoning_probe_last\u{1}";
+    let Ok(template) = env.get_template(template_name) else {
+        return false;
+    };
+    let arguments = if arguments_string {
+        json!("{}")
+    } else {
+        json!({})
+    };
+    let render = |reasoning: serde_json::Value| {
+        let ctx = context! {
+            messages => json!([
+                {"role": "user", "content": "u"},
+                {"role": "assistant", "content": "", "reasoning_content": reasoning, "tool_calls": [{
+                    "id": "call_probe",
+                    "type": "function",
+                    "function": {"name": "probe", "arguments": arguments}
+                }]},
+                {"role": "tool", "tool_call_id": "call_probe", "content": "r"}
+            ]),
+            add_generation_prompt => true,
+            tools => tools,
+            bos_token => tok.bos,
+            eos_token => tok.eos,
+            unk_token => tok.unk,
+        };
+        template.render(&ctx).unwrap_or_default()
+    };
+    if !render(json!(FIRST)).contains(FIRST) {
+        return false;
+    }
+    let array_out = render(json!([FIRST, LAST]));
+    !(array_out.contains(FIRST) || array_out.contains(LAST))
+}
+
+/// Detects if a template requires content as arrays (multimodal) vs strings (text-only).
+/// Returns true if the template only works with array format.
+fn detect_content_array_usage(env: &Environment) -> bool {
+    let out_array = render_default_probe(
+        env,
+        json!([{"role": "user", "content": [{"type": "text", "text": "template_test"}]}]),
+    );
+    let out_string =
+        render_default_probe(env, json!([{"role": "user", "content": "template_test"}]));
+
+    // If array works but string doesn't, template requires arrays
+    out_array.contains("template_test") && !out_string.contains("template_test")
+}
+
+/// Detects text-part rendering without assuming a separator. Adding an unused
+/// field must not change the output: printing an array or its parts (including
+/// through `tojson`) would expose that field instead of just their text.
+///
+/// This is conservative: templates that reject extra fields or produce changing
+/// output can miss detection and retain the existing string fallback.
+fn detect_native_text_array_roles(
+    env: &Environment,
+    template_name: &str,
+    tools: &Option<serde_json::Value>,
+    tok: &ProbeTokens,
+    arguments_string: bool,
+) -> Vec<&'static str> {
+    const FIRST: &str = "dynamo_text_array_probe_first";
+    const LAST: &str = "dynamo_text_array_probe_last";
+    let Ok(template) = env.get_template(template_name) else {
+        return Vec::new();
+    };
+    let arguments = if arguments_string {
+        json!("{}")
+    } else {
+        json!({})
+    };
+    let render = |role: &str, content: &serde_json::Value| {
+        let mut message = json!({"role": role, "content": content});
+        let user = json!({"role": "user", "content": "u"});
+        let messages = match role {
+            "user" => json!([message]),
+            "assistant" => json!([user, message, user]),
+            "tool" => {
+                message["tool_call_id"] = json!("call_probe");
+                let call = json!({"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "call_probe",
+                    "type": "function",
+                    "function": {"name": "probe", "arguments": arguments}
+                }]});
+                json!([user, call, message])
+            }
+            _ => json!([message, user]),
+        };
+        let ctx = context! {
+            messages => messages,
+            add_generation_prompt => false,
+            tools => tools,
+            bos_token => tok.bos,
+            eos_token => tok.eos,
+            unk_token => tok.unk,
+        };
+        template.render(ctx)
+    };
+    let parts = json!([{"type": "text", "text": FIRST}, {"type": "text", "text": LAST}]);
+    let mut with_metadata = parts.clone();
+    for part in with_metadata.as_array_mut().unwrap() {
+        part["__dynamo_probe_metadata"] = json!("unused");
+    }
+    ["system", "developer", "user", "assistant", "tool"]
+        .into_iter()
+        .filter(|role| {
+            let Ok(output) = render(role, &parts) else {
+                return false;
+            };
+            let (Some(first), Some(last)) = (output.find(FIRST), output.find(LAST)) else {
+                return false;
+            };
+            first < last && render(role, &with_metadata).is_ok_and(|other| other == output)
+        })
+        .collect()
+}
+
+/// Picks an image-placeholder template by sniffing the chat template source
+/// for distinctive role/end markers.
+///
+/// Returned string is a format with `{n}` standing in for the 1-based image
+/// index (numbered Phi-3 placeholders) or just a static placeholder (LLaVA).
+/// Returns `None` when we don't know a flatten strategy for this template —
+/// callers leave the mixed-content array untouched in that case.
+///
+/// The detection is intentionally narrow: only families whose chat templates
+/// concatenate `message.content` with strings (and therefore can't render a
+/// content array) need this. Qwen-VL / LLaVA-NeXT iterate `content` natively
+/// and don't reach the flatten path at all.
+fn detect_image_placeholder_template(env: &Environment) -> Option<&'static str> {
+    let src = env
+        .get_template("default")
+        .ok()
+        .map(|t| t.source().to_string())
+        .unwrap_or_default();
+    // Phi-3-vision template constructs `<|user|>` at runtime via
+    // `'<|' + message['role'] + '|>'`, so the literal `<|user|>` never
+    // appears in the source. The literals that ARE in the source are
+    // `<|end|>` (end-of-turn) and `<|assistant|>` (generation prompt).
+    if src.contains("<|end|>") && src.contains("<|assistant|>") {
+        return Some("<|image_{n}|>");
+    }
+    // LLaVA-1.5: USER:/ASSISTANT: convention with `+ message['content']`.
+    if src.contains("USER:") && src.contains("ASSISTANT:") {
+        return Some("<image>");
+    }
+    // Pure pass-through templates (e.g. NVIDIA-Nemotron-Parse's
+    // `{% for message in messages %}{{ message['content'] }}{% endfor %}`)
+    // emit `message.content` verbatim with no role markers or special tokens.
+    // These are typically encoder-decoder document models where the image is
+    // consumed by the vision encoder out-of-band and contributes NO token to
+    // the decoder prompt (the prompt is just the control tokens, e.g.
+    // `</s><s><predict_bbox>...`). A mixed text+image content array would
+    // otherwise be JSON-serialized into the prompt by `{{ message.content }}`,
+    // producing garbage. The empty placeholder makes the flatten path drop the
+    // image part from the text while preserving the text parts — exactly what
+    // these models expect.
+    if detect_passthrough_template(env) {
+        return Some("");
+    }
+    None
+}
+
+/// Detects a pure pass-through chat template: one that emits `message.content`
+/// verbatim with no role markers, BOS/EOS, or other decoration, AND does not
+/// render content arrays natively. Callers use this to pick an empty image
+/// placeholder (drop images from the rendered text; the vision encoder consumes
+/// them out-of-band — see Nemotron-Parse).
+///
+/// Two probes against the `default` template (`add_generation_prompt=false`,
+/// mirroring `detect_content_array_usage`), both with a control-char sentinel
+/// that cannot collide with literal template text:
+///  1. string content must round-trip verbatim (the pass-through property), and
+///  2. a mixed text+image array must NOT be rendered natively. A pure
+///     pass-through stringifies `{{ content }}` on the array (retaining the
+///     serialized dict structure); a template with a native array branch emits
+///     the text value plus its own image marker. The latter handles images
+///     itself, so it must keep the array (return `false` here) rather than get
+///     the empty placeholder that would drop the image before its branch runs.
+fn detect_passthrough_template(env: &Environment) -> bool {
+    const PROBE: &str = "\u{1}dynamo_passthrough_probe\u{1}";
+    // (1) String content must pass through verbatim. `.trim()` tolerates a
+    // trailing newline some pass-through templates emit.
+    let out_string = render_default_probe(env, json!([{"role": "user", "content": PROBE}]));
+    if out_string.trim() != PROBE {
+        return false;
+    }
+    // (2) A mixed text+image array must not be rendered natively: a pure
+    // pass-through stringifies it (output keeps the `[ ... "type" ...` structure),
+    // whereas a native array branch emits the text value + its own image marker.
+    let out_mixed = render_default_probe(
+        env,
+        json!([{"role": "user", "content": [{"type": "text", "text": PROBE}, {"type": "image"}]}]),
+    );
+    out_mixed.contains('[') && out_mixed.contains("type")
+}
+
+/// Normalize HF extensions and Python dict method calls for minijinja.
+///
+/// JSON schemas commonly use an `items` key for array item definitions. In
+/// minijinja, `foo.items()` can resolve `items` as a map entry before the
+/// pycompat method callback sees it, causing "object is not callable" for
+/// templates that iterate OpenAI tool schemas. The `items` filter gives the same
+/// map iteration behavior without colliding with schema keys.
+/// Only executable tags are normalized; comments, raw blocks, and quoted strings
+/// can contain tag-shaped text that must remain literal.
+fn normalize_jinja_syntax(template: &str) -> (String, Option<EffortTemplate>) {
+    let profile = EffortTemplate::detect(template);
+    let mut adapted_effort = None;
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+
+    while i < template.len() {
+        if let Some(effort) = profile
+            && template[i..].starts_with('{')
+            && let Some((len, tag)) = effort.guarded_tag(&template[i..])
+        {
+            adapted_effort = Some(effort);
+            out.push_str(&tag);
+            i += len;
+            continue;
+        }
+        if template[i..].starts_with("{#") {
+            let Some(end) = find_tag_end(template, i + 2, "#}") else {
+                out.push_str(&template[i..]);
+                break;
+            };
+            out.push_str(&template[i..end]);
+            i = end;
+        } else if template[i..].starts_with("{{") {
+            let Some(end) = find_tag_end(template, i + 2, "}}") else {
+                out.push_str(&template[i..]);
+                break;
+            };
+            out.push_str("{{");
+            out.push_str(&normalize_jinja_code_segment(&template[i + 2..end - 2]));
+            out.push_str("}}");
+            i = end;
+        } else if template[i..].starts_with("{%") {
+            let Some(end) = find_tag_end(template, i + 2, "%}") else {
+                out.push_str(&template[i..]);
+                break;
+            };
+            let inner = &template[i + 2..end - 2];
+            if is_jinja_block_name(inner, "raw") {
+                if let Some(raw_end) = find_raw_block_end(template, end) {
+                    out.push_str(&template[i..raw_end]);
+                    i = raw_end;
+                } else {
+                    out.push_str(&template[i..]);
+                    break;
+                }
+            } else {
+                out.push_str("{%");
+                out.push_str(&normalize_jinja_block(inner));
+                out.push_str("%}");
+                i = end;
+            }
+        } else {
+            let ch = template[i..].chars().next().expect("valid char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    (out, adapted_effort)
+}
+
+fn normalize_jinja_block(inner: &str) -> String {
+    let code = inner.strip_prefix(['-', '+']).unwrap_or(inner);
+    let code = code.strip_suffix(['-', '+']).unwrap_or(code).trim();
+    let replacement = match code {
+        // HF's AssistantTracker uses a CallBlock: render the body with local
+        // variable scope, then optionally record its character offsets. Serving
+        // needs the text only. A `with` block preserves that scope and, unlike
+        // deleting the tags, also preserves +/- and implicit block whitespace.
+        "generation" => "with",
+        "endgeneration" => "endwith",
+        _ => return normalize_jinja_code_segment(inner),
+    };
+    inner.replacen(code, replacement, 1)
+}
+
+fn find_tag_end(template: &str, start: usize, close: &str) -> Option<usize> {
+    if close == "#}" {
+        return template[start..]
+            .find(close)
+            .map(|relative| start + relative + close.len());
+    }
+
+    let mut quote = None;
+    let mut escaped = false;
+    let mut braces: usize = 0;
+    for (offset, ch) in template[start..].char_indices() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else if braces == 0 && template[start + offset..].starts_with(close) {
+            return Some(start + offset + close.len());
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == '{' {
+            braces += 1;
+        } else if ch == '}' {
+            braces = braces.saturating_sub(1);
+        }
+    }
+    None
+}
+
+fn find_raw_block_end(template: &str, start: usize) -> Option<usize> {
+    let mut i = start;
+    while let Some(relative_open) = template[i..].find("{%") {
+        let open = i + relative_open;
+        // Raw text can contain unmatched quotes or nested tag-shaped text.
+        // Only an actual endraw tag has syntax here.
+        let rest = &template[open + 2..];
+        let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest).trim_start();
+        if let Some(rest) = rest.strip_prefix("endraw") {
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
+            if rest.starts_with("%}") {
+                return Some(template.len() - rest.len() + 2);
+            }
+        }
+        i = open + 2;
+    }
+    None
+}
+
+fn is_jinja_block_name(inner: &str, name: &str) -> bool {
+    let code = inner.strip_prefix(['-', '+']).unwrap_or(inner);
+    code.strip_suffix(['-', '+']).unwrap_or(code).trim() == name
+}
+
+fn normalize_jinja_code_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    while i < segment.len() {
+        let ch = segment[i..].chars().next().expect("valid char boundary");
+
+        if let Some(q) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            out.push(ch);
+            i += ch.len_utf8();
+        } else if segment[i..].starts_with(".items()") {
+            out.push_str("|items");
+            i += ".items()".len();
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+/// Detects the Gemma4 tool template shape that replays assistant thinking from
+/// the upstream/vLLM-style `message.reasoning` field.
+fn is_gemma4_reasoning_field_template_source(source: &str) -> bool {
+    source.contains("<|channel>thought")
+        && source.contains("<|tool_call>call:")
+        && (source.contains("message.get('reasoning')")
+            || source.contains("message.get(\"reasoning\")"))
+        && !source.contains("reasoning_content")
+}
+
+/// The stock template has a single `message.reasoning` block before the
+/// tool-call loop. Dynamo can carry reasoning as N+1 segments around N tool
+/// calls, so the renderer patches that known template shape at load time:
+/// segment i is emitted immediately before tool_call i, and the optional
+/// trailing segment is emitted after the final tool call.
+fn adapt_gemma4_reasoning_template_source(source: &str) -> String {
+    const OLD_REASONING_BLOCK: &str = "{%- if message.get('reasoning') and loop.index0 > ns_turn.last_user_idx and message.get('tool_calls') -%}
+        {{- '<|channel>thought\\n' + message['reasoning'] + '\\n<channel|>'}}
+    {%- endif -%}";
+    const NEW_REASONING_BLOCK: &str = "{%- set dyn_gemma4_reasoning_value = message.get('reasoning') or message.get('reasoning_content') -%}
+    {%- set dyn_gemma4_reasoning_segments = [] -%}
+    {%- if dyn_gemma4_reasoning_value is string -%}
+        {%- set dyn_gemma4_reasoning_segments = [dyn_gemma4_reasoning_value] -%}
+    {%- elif dyn_gemma4_reasoning_value is sequence -%}
+        {%- set dyn_gemma4_reasoning_segments = dyn_gemma4_reasoning_value -%}
+    {%- endif -%}
+    {%- if dyn_gemma4_reasoning_value and not message.get('tool_calls') -%}
+        {%- for dyn_gemma4_reasoning_segment in dyn_gemma4_reasoning_segments -%}
+            {%- if dyn_gemma4_reasoning_segment -%}
+                {{- '<|channel>thought\\n' + dyn_gemma4_reasoning_segment + '\\n<channel|>'}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}";
+    const OLD_TOOL_LOOP_START: &str = "{%- for tool_call in message['tool_calls'] -%}
+                    {%- set function = tool_call['function'] -%}";
+    const NEW_TOOL_LOOP_START: &str = "{%- for tool_call in message['tool_calls'] -%}
+                    {%- set dyn_gemma4_reasoning_segment = dyn_gemma4_reasoning_segments[loop.index0] | default('') -%}
+                    {%- if dyn_gemma4_reasoning_segment -%}
+                        {{- '<|channel>thought\\n' + dyn_gemma4_reasoning_segment + '\\n<channel|>'}}
+                    {%- endif -%}
+                    {%- set function = tool_call['function'] -%}";
+    const OLD_TOOL_LOOP_END: &str = "{{- '}<tool_call|>' -}}
+                {%- endfor -%}";
+    const NEW_TOOL_LOOP_END: &str = "{{- '}<tool_call|>' -}}
+                {%- endfor -%}
+                {%- set dyn_gemma4_trailing_reasoning = dyn_gemma4_reasoning_segments[message['tool_calls'] | length] | default('') -%}
+                {%- if dyn_gemma4_trailing_reasoning -%}
+                    {{- '<|channel>thought\\n' + dyn_gemma4_trailing_reasoning + '\\n<channel|>'}}
+                {%- endif -%}";
+
+    if !source.contains(OLD_REASONING_BLOCK)
+        || !source.contains(OLD_TOOL_LOOP_START)
+        || !source.contains(OLD_TOOL_LOOP_END)
+    {
+        return source.to_string();
+    }
+
+    source
+        .replace(OLD_REASONING_BLOCK, NEW_REASONING_BLOCK)
+        .replace(OLD_TOOL_LOOP_START, NEW_TOOL_LOOP_START)
+        .replace(OLD_TOOL_LOOP_END, NEW_TOOL_LOOP_END)
+}
+
+fn normalize_chat_template(source: &str) -> (String, Option<EffortTemplate>) {
+    let (source, effort) = normalize_jinja_syntax(source);
+
+    let source = if is_gemma4_reasoning_field_template_source(&source) {
+        adapt_gemma4_reasoning_template_source(&source)
+    } else if is_minimax_m2_template_source(&source) {
+        adapt_minimax_m2_thinking_template_source(&source)
+    } else {
+        source
+    };
+    (source, effort)
+}
+
+#[cfg(test)]
+pub(super) fn normalize_chat_template_source(source: &str) -> String {
+    normalize_chat_template(source).0
+}
+
+/// Find a capability marker in executable Jinja, excluding prose, comments,
+/// quoted strings and raw blocks. MiniJinja's undeclared-variable analysis
+/// treats `set x = x | default(...)` as already assigned and misses this
+/// template's self-defaulting `deferred_render_mode` declaration.
+pub(super) fn template_references_variable(source: &str, variable: &str) -> bool {
+    let mut offset = 0;
+    while offset < source.len() {
+        let rest = &source[offset..];
+        if rest.starts_with("{#") {
+            let Some(end) = rest.find("#}") else {
+                return false;
+            };
+            offset += end + 2;
+        } else if rest.starts_with("{{") || rest.starts_with("{%") {
+            let block = rest.starts_with("{%");
+            let Some(end) = find_tag_end(source, offset + 2, if block { "%}" } else { "}}" })
+            else {
+                return false;
+            };
+            let code = &source[offset + 2..end - 2];
+            if block && is_jinja_block_name(code, "raw") {
+                let Some(raw_end) = find_raw_block_end(source, end) else {
+                    return false;
+                };
+                offset = raw_end;
+                continue;
+            }
+            let mut chars = code.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\'' || ch == '"' {
+                    while let Some(next) = chars.next() {
+                        if next == '\\' {
+                            chars.next();
+                        } else if next == ch {
+                            break;
+                        }
+                    }
+                } else if ch.is_ascii_alphabetic() || ch == '_' {
+                    let mut identifier = String::from(ch);
+                    while chars
+                        .peek()
+                        .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
+                    {
+                        identifier.push(chars.next().unwrap());
+                    }
+                    if identifier == variable {
+                        return true;
+                    }
+                }
+            }
+            offset = end;
+        } else {
+            offset += rest.chars().next().unwrap().len_utf8();
+        }
+    }
+    false
+}
+
+impl JinjaEnvironment {
+    fn env(self) -> Environment<'static> {
+        self.env
+    }
+}
+
+impl Default for JinjaEnvironment {
+    fn default() -> Self {
+        let mut env = Environment::new();
+
+        env.set_lstrip_blocks(true);
+        env.set_trim_blocks(true);
+
+        JinjaEnvironment { env }
+    }
+}
+
+impl HfTokenizerConfigJsonFormatter {
+    #[cfg(test)]
+    pub fn new(config: ChatTemplate, mixins: ContextMixins) -> anyhow::Result<Self> {
+        Self::with_options(config, mixins, true)
+    }
+
+    pub fn with_options(
+        config: ChatTemplate,
+        mixins: ContextMixins,
+        exclude_tools_when_tool_choice_none: bool,
+    ) -> anyhow::Result<Self> {
+        let mut env = JinjaEnvironment::default().env();
+
+        let chat_template = config.chat_template.as_ref().ok_or(anyhow::anyhow!(
+            "chat_template field is required in the tokenizer_config.json file"
+        ))?;
+
+        // Safely handle chat templates that check the length of arguments like `tools` even
+        // when `tools=None` when rendered through minijinja. For example:
+        // https://github.com/vllm-project/vllm/blob/d95d0f4b985f28ea381e301490f9d479b34d8980/examples/tool_chat_template_hermes.jinja#L36
+        env.add_filter("length", |value: Value| -> usize {
+            use minijinja::value::ValueKind;
+            match value.kind() {
+                ValueKind::Undefined | ValueKind::None => 0,
+                _ => value.len().unwrap_or(0),
+            }
+        });
+
+        // add pycompat
+        // todo: should we use this: minijinja_contrib::add_to_environment(&mut env);
+        env.set_unknown_method_callback(python_methods);
+        env.add_filter("trim", python_trim);
+
+        env.add_filter("tojson", tojson);
+        env.add_filter("string", python_string);
+        env.set_formatter(python_formatter);
+
+        // Templates that round-trip tool call `arguments` (a JSON string) back into an
+        // object need this; minijinja has no builtin. Both spellings are in the wild.
+        env.add_filter("fromjson", fromjson);
+        env.add_filter("from_json", fromjson);
+
+        env.add_function("raise_exception", raise_exception);
+        env.add_function("strftime_now", strftime_now);
+
+        let mut supports_add_generation_prompt = None;
+        let mut default_effort_template = None;
+        let mut tool_use_effort_template = None;
+
+        match &chat_template.0 {
+            Either::Left(x) => {
+                if x.contains("add_generation_prompt") {
+                    tracing::debug!(
+                        "Chat template contains `add_generation_prompt` key. This model supports add_generation_prompt."
+                    );
+                    supports_add_generation_prompt = Some(true);
+                }
+                // Remove known non-standard tags before validation (they don't affect output)
+                let (template_cleaned, effort) = normalize_chat_template(x);
+                default_effort_template = effort;
+                tool_use_effort_template = effort;
+                env.add_template_owned("default", template_cleaned.clone())?;
+                env.add_template_owned("tool_use", template_cleaned)?;
+            }
+            Either::Right(map) => {
+                for t in map {
+                    // Hugging Face saves named templates as
+                    // `{"name": "default", "template": "..."}`; a
+                    // `{"default": "..."}` entry also names its template.
+                    let named: Vec<(&String, &String)> = match (t.get("name"), t.get("template")) {
+                        (Some(name), Some(template)) if t.len() == 2 => vec![(name, template)],
+                        _ => t.iter().collect(),
+                    };
+                    for (k, v) in named {
+                        if v.contains("add_generation_prompt") {
+                            match supports_add_generation_prompt {
+                                Some(true) | None => {
+                                    tracing::debug!(
+                                        "Chat template contains `add_generation_prompt` key. This model supports add_generation_prompt."
+                                    );
+                                    supports_add_generation_prompt = Some(true);
+                                }
+                                Some(false) => {
+                                    tracing::warn!(
+                                        "Not all templates contain `add_generation_prompt` key. This model does not support add_generation_prompt."
+                                    );
+                                }
+                            }
+                        } else {
+                            supports_add_generation_prompt = Some(false);
+                        }
+                        // Remove known non-standard tags before validation (they don't affect output)
+                        let (template_cleaned, effort) = normalize_chat_template(v);
+                        match k.as_str() {
+                            "default" => default_effort_template = effort,
+                            "tool_use" => tool_use_effort_template = effort,
+                            _ => (),
+                        }
+                        env.add_template_owned(k.to_string(), template_cleaned)?;
+                    }
+                }
+                if env.templates().count() == 0 {
+                    anyhow::bail!(
+                        "Chat template does not contain a `tool_use` or `default` key. Please ensure it contains at least a `default` key, although `tool_use` should be specified for using tools."
+                    );
+                }
+            }
+        }
+
+        // Detect at model load time whether this template requires content arrays
+        let requires_content_arrays = detect_content_array_usage(&env);
+
+        // Pick a per-family placeholder for the mixed-content → string flatten
+        // path. `None` is the safe default — the existing behavior in
+        // `may_be_fix_msg_content` leaves mixed arrays untouched.
+        let image_placeholder_template = if requires_content_arrays {
+            None
+        } else {
+            detect_image_placeholder_template(&env)
+        };
+
+        // Detect if a given template natively handles reasoning_content (e.g.
+        // Nemotron, Qwen3, or a Gemma4 tool template adapted by
+        // `normalize_chat_template`). If so, we must NOT inject <think>
+        // blocks for that template — it renders reasoning itself. Per-template
+        // (default vs tool_use) because HF configs can register different sources
+        // for each: Gemma4 adapts only its `tool_use` template to read
+        // `reasoning_content`, so a global `any()` flag would wrongly suppress
+        // injection on the untouched `default` path and silently drop reasoning.
+        let template_handles_reasoning = |name: &str| -> bool {
+            env.templates()
+                .find(|(n, _)| *n == name)
+                .map(|(_, tmpl)| tmpl.source().contains("reasoning_content"))
+                .unwrap_or(false)
+        };
+        let default_template_handles_reasoning = template_handles_reasoning("default");
+        let tool_use_template_handles_reasoning = template_handles_reasoning("tool_use");
+
+        let probe_tokens = ProbeTokens {
+            bos: config.bos_tok(),
+            eos: config.eos_tok(),
+            unk: config.unk_tok(),
+        };
+        let default_probe_tools = Option::<serde_json::Value>::None;
+        let tool_use_probe_tools = Some(json!([{
+            "type": "function",
+            "function": {
+                "name": "probe",
+                "description": "",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }]));
+        let default_template_handles_tool_calls_arguments_string =
+            detect_tool_calls_arguments_string(
+                &env,
+                "default",
+                &default_probe_tools,
+                &probe_tokens,
+            );
+        let tool_use_template_handles_tool_calls_arguments_string =
+            detect_tool_calls_arguments_string(
+                &env,
+                "tool_use",
+                &tool_use_probe_tools,
+                &probe_tokens,
+            );
+        let default_native_text_array_roles = detect_native_text_array_roles(
+            &env,
+            "default",
+            &default_probe_tools,
+            &probe_tokens,
+            default_template_handles_tool_calls_arguments_string,
+        );
+        let tool_use_native_text_array_roles = detect_native_text_array_roles(
+            &env,
+            "tool_use",
+            &tool_use_probe_tools,
+            &probe_tokens,
+            tool_use_template_handles_tool_calls_arguments_string,
+        );
+        let mut default_system_normalization =
+            detect_system_normalization(&env, "default", &default_probe_tools, &probe_tokens);
+        let mut tool_use_system_normalization =
+            detect_system_normalization(&env, "tool_use", &tool_use_probe_tools, &probe_tokens);
+        default_system_normalization.fallback_developer = detect_developer_fallback(
+            &env,
+            "default",
+            &default_probe_tools,
+            &probe_tokens,
+            requires_content_arrays,
+            &default_native_text_array_roles,
+            false,
+        );
+        default_system_normalization.fallback_developer_in_history = detect_developer_fallback(
+            &env,
+            "default",
+            &default_probe_tools,
+            &probe_tokens,
+            requires_content_arrays,
+            &default_native_text_array_roles,
+            true,
+        );
+        tool_use_system_normalization.fallback_developer = detect_developer_fallback(
+            &env,
+            "tool_use",
+            &tool_use_probe_tools,
+            &probe_tokens,
+            requires_content_arrays,
+            &tool_use_native_text_array_roles,
+            false,
+        );
+        tool_use_system_normalization.fallback_developer_in_history = detect_developer_fallback(
+            &env,
+            "tool_use",
+            &tool_use_probe_tools,
+            &probe_tokens,
+            requires_content_arrays,
+            &tool_use_native_text_array_roles,
+            true,
+        );
+        default_system_normalization.keep_rewritten_developers_as_system();
+        tool_use_system_normalization.keep_rewritten_developers_as_system();
+        let default_template_requires_reasoning_string = default_template_handles_reasoning
+            && detect_reasoning_string_requirement(
+                &env,
+                "default",
+                &default_probe_tools,
+                &probe_tokens,
+                default_template_handles_tool_calls_arguments_string,
+            );
+        let tool_use_template_requires_reasoning_string = tool_use_template_handles_reasoning
+            && detect_reasoning_string_requirement(
+                &env,
+                "tool_use",
+                &tool_use_probe_tools,
+                &probe_tokens,
+                tool_use_template_handles_tool_calls_arguments_string,
+            );
+
+        // Detect each variant once so rendering can safely fall back to flat tools.
+        let handles_native_tools = |name| {
+            env.get_template(name).ok().is_some_and(|template| {
+                template_references_variable(template.source(), "deferred_render_mode")
+            })
+        };
+        let default_template_handles_native_tools = handles_native_tools("default");
+        let tool_use_template_handles_native_tools = handles_native_tools("tool_use");
+
+        let default_preserves_think_literals_with_reasoning = default_template_handles_reasoning
+            && preserves_think_literals_with_reasoning(
+                &env,
+                "default",
+                &default_probe_tools,
+                &probe_tokens,
+            );
+        let tool_use_preserves_think_literals_with_reasoning = tool_use_template_handles_reasoning
+            && preserves_think_literals_with_reasoning(
+                &env,
+                "tool_use",
+                &tool_use_probe_tools,
+                &probe_tokens,
+            );
+        let control_markers = super::oai::ControlMarkers::from_config(&config);
+        let explicit_reasoning_control_markers = (default_preserves_think_literals_with_reasoning
+            || tool_use_preserves_think_literals_with_reasoning)
+            .then(|| control_markers.with_literal_think_markers());
+
+        Ok(HfTokenizerConfigJsonFormatter {
+            default_effort_template,
+            tool_use_effort_template,
+            env,
+            config,
+            control_markers,
+            explicit_reasoning_control_markers,
+            mixins: Arc::new(mixins),
+            supports_add_generation_prompt: supports_add_generation_prompt.unwrap_or(false),
+            content_format: ChatTemplateContentFormat::Auto,
+            requires_content_arrays,
+            default_native_text_array_roles,
+            tool_use_native_text_array_roles,
+            exclude_tools_when_tool_choice_none,
+            default_template_handles_native_tools,
+            tool_use_template_handles_native_tools,
+            default_template_handles_reasoning,
+            tool_use_template_handles_reasoning,
+            default_template_requires_reasoning_string,
+            tool_use_template_requires_reasoning_string,
+            default_preserves_think_literals_with_reasoning,
+            tool_use_preserves_think_literals_with_reasoning,
+            image_placeholder_template,
+            default_template_handles_tool_calls_arguments_string,
+            tool_use_template_handles_tool_calls_arguments_string,
+            default_system_normalization,
+            tool_use_system_normalization,
+        })
+    }
+}
+
+// impl JinjaEnvironment {
+//     /// Renders the template with the provided messages.
+//     /// This function reuses the pre-compiled template for efficiency.
+//     pub fn render(&self, template_id: &str, ctx: &dyn erased_serde::Serialize) -> Result<String> {
+//         let tmpl = self.env.get_template(template_id)?;
+//         Ok(tmpl.render(ctx)?)
+//     }
+
+//     // fn apply_tool_template()
+// }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds the same `default`-template env the production renderer uses
+    /// (`JinjaEnvironment::default()`), with `src` registered as `default`.
+    fn env_with_default(src: &str) -> Environment<'static> {
+        let mut env = JinjaEnvironment::default().env();
+        env.add_template_owned("default", src.to_string()).unwrap();
+        env
+    }
+
+    #[test]
+    fn text_array_probe_rejects_containers_errors_and_incomplete_text() {
+        for body in [
+            "{{ m.content }}",
+            "{{ m.content | tojson }}",
+            "{% if m.content is string %}{{ m.content }}{% else %}\
+             {% for p in m.content %}{{ p }}{% endfor %}{% endif %}",
+            "{{ '<user>' + m.content + '</user>' }}",
+            "{{ m.content.strip() }}",
+            "{% if m.content is string %}{{ m.content }}{% else %}\
+             {{ m.content[0].text }}{% endif %}",
+            "{% if m.content is string %}{{ m.content }}{% else %}\
+             {% for p in m.content %}\
+             {% if p.__dynamo_probe_metadata is defined %}{{ raise_exception('extra field') }}{% endif %}\
+             {{ p.text }}{% endfor %}{% endif %}",
+            "{% if m.content is string %}{{ m.content }}{% else %}\
+             {% for p in m.content %}{{ p.text }}{{ p | length }}{% endfor %}{% endif %}",
+        ] {
+            let source = format!("{{% for m in messages %}}{body}{{% endfor %}}");
+            let formatter = HfTokenizerConfigJsonFormatter::new(
+                serde_json::from_value(json!({"chat_template": source})).unwrap(),
+                ContextMixins::new(&[]),
+            )
+            .unwrap();
+            assert!(
+                formatter.default_native_text_array_roles.is_empty(),
+                "{body}"
+            );
+            assert!(
+                formatter.tool_use_native_text_array_roles.is_empty(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_array_probe_supplies_tokens_tools_and_tool_call_history() {
+        let body = concat!(
+            "{% for m in messages %}",
+            "{% if m.tool_calls %}",
+            "{% if m.tool_calls[0].function.arguments is string %}",
+            "{{ m.tool_calls[0].function.arguments }}",
+            "{% else %}{{ raise_exception('arguments must be strings') }}{% endif %}",
+            "{% endif %}",
+            "{% if m.role == 'tool' and (m.tool_call_id != 'call_probe' or messages[-2].tool_calls[0].id != m.tool_call_id) %}",
+            "{{ raise_exception('missing tool call') }}{% endif %}",
+            "{% if m.content is string %}{{ m.content }}{% else %}",
+            "{% for p in m.content %}{{ p.text }}{% endfor %}{% endif %}",
+            "{% endfor %}{{ bos_token + eos_token + unk_token }}",
+        );
+        let default = format!(
+            "{{% if tools is not none %}}{{{{ raise_exception('unexpected tools') }}}}{{% endif %}}{body}"
+        );
+        let tool_use = format!(
+            "{{% if tools | length != 1 or tools[0].function.name != 'probe' %}}\
+             {{{{ raise_exception('missing tools') }}}}{{% endif %}}{body}"
+        );
+        let formatter = HfTokenizerConfigJsonFormatter::new(
+            serde_json::from_value(json!({
+                "chat_template": [{"default": default}, {"tool_use": tool_use}],
+                "bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>",
+            }))
+            .unwrap(),
+            ContextMixins::new(&[]),
+        )
+        .unwrap();
+        let roles = ["system", "developer", "user", "assistant", "tool"];
+        assert_eq!(formatter.default_native_text_array_roles, roles);
+        assert_eq!(formatter.tool_use_native_text_array_roles, roles);
+    }
+
+    #[test]
+    fn test_generation_tags_with_and_without_left_trim() {
+        for (source, expected) in [
+            ("A {% generation %} B {% endgeneration %} C", "A  B  C"),
+            (
+                "A \n{%- generation %}\n B \n{%- endgeneration %}\n C",
+                "A B C",
+            ),
+            ("A {%- generation %} B {% endgeneration %} C", "A B  C"),
+            ("A {% generation %} B {%- endgeneration %} C", "A  B C"),
+        ] {
+            let formatter = HfTokenizerConfigJsonFormatter::new(
+                serde_json::from_value(json!({"chat_template": source})).unwrap(),
+                ContextMixins::new(&[]),
+            )
+            .unwrap();
+            let rendered = formatter
+                .env
+                .get_template("default")
+                .unwrap()
+                .render(context! {})
+                .unwrap();
+            assert_eq!(rendered, expected, "source: {source:?}");
+        }
+    }
+
+    /// NVIDIA-Nemotron-Parse ships a pure pass-through chat template
+    /// (`{% for message in messages %}{{ message['content'] }}{% endfor %}`).
+    /// It must be detected as: (a) not requiring content arrays, and
+    /// (b) using an empty image placeholder, so a mixed text+image request
+    /// flattens to the text-only control-token prompt instead of being
+    /// JSON-serialized into the prompt.
+    #[test]
+    fn test_detect_nemotron_parse_passthrough_template() {
+        let env =
+            env_with_default("{% for message in messages %}{{ message['content'] }}{% endfor %}");
+
+        assert!(
+            detect_passthrough_template(&env),
+            "pure pass-through template should be detected"
+        );
+        assert!(
+            !detect_content_array_usage(&env),
+            "pass-through template renders string content fine, so does not require arrays"
+        );
+        assert_eq!(
+            detect_image_placeholder_template(&env),
+            Some(""),
+            "pass-through template should flatten images to an empty placeholder"
+        );
+    }
+
+    /// A decorated template (role markers / special tokens added around
+    /// content) is NOT a pass-through and must not get the empty placeholder.
+    #[test]
+    fn test_decorated_template_is_not_passthrough() {
+        let env = env_with_default(
+            "{% for message in messages %}<|{{ message['role'] }}|>{{ message['content'] }}<|end|>{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}",
+        );
+
+        assert!(
+            !detect_passthrough_template(&env),
+            "template that wraps content in role markers is not pass-through"
+        );
+    }
+
+    /// A template that passes *string* content through verbatim but also has a
+    /// native *array* branch emitting an image marker must NOT be treated as
+    /// pass-through: its array branch renders images itself, so flattening to an
+    /// empty placeholder would drop the image before that branch runs. The
+    /// mixed-array probe distinguishes it from a pure pass-through.
+    #[test]
+    fn test_string_passthrough_with_native_array_branch_is_not_passthrough() {
+        let env = env_with_default(
+            "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<image>{% else %}{{ part['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}",
+        );
+
+        assert!(
+            !detect_passthrough_template(&env),
+            "template with a native content-array branch is not pass-through"
+        );
+        assert_eq!(
+            detect_image_placeholder_template(&env),
+            None,
+            "template that natively renders image markers must keep the content array"
+        );
+    }
+
+    #[test]
+    fn test_normalize_dict_method_calls_rewrites_items_method() {
+        let template = "{% for k, v in tool.parameters.properties.items() %}{{ k }}{% endfor %}";
+        let (result, _) = normalize_jinja_syntax(template);
+        assert_eq!(
+            result,
+            "{% for k, v in tool.parameters.properties|items %}{{ k }}{% endfor %}"
+        );
+    }
+
+    #[test]
+    fn test_normalize_dict_method_calls_rewrites_expression_items_method() {
+        let template = "{{ tool.parameters.properties.items() }}";
+        let (result, _) = normalize_jinja_syntax(template);
+        assert_eq!(result, "{{ tool.parameters.properties|items }}");
+    }
+
+    #[test]
+    fn test_normalize_dict_method_calls_preserves_literal_text() {
+        let template = "Do not rewrite literal .items() text.";
+        let (result, _) = normalize_jinja_syntax(template);
+        assert_eq!(result, template);
+    }
+
+    #[test]
+    fn test_normalize_dict_method_calls_preserves_comments_raw_and_strings() {
+        let template = concat!(
+            "{# comment .items() #}",
+            "{% raw %}{{ tool.parameters.properties.items() }}{% endraw %}",
+            "{{ '.items()' }}",
+            "{{ \".items()\" }}",
+        );
+        let (result, _) = normalize_jinja_syntax(template);
+        assert_eq!(result, template);
+    }
+
+    #[test]
+    fn test_normalize_dict_method_calls_avoids_schema_items_collision() {
+        let (template, _) = normalize_jinja_syntax(
+            "{% for param_name, param_spec in tool.parameters.properties.items() %}{{ param_name }}={{ param_spec.type }};{% endfor %}",
+        );
+
+        let mut env = Environment::new();
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_template("t", &template).unwrap();
+
+        let tool = json!({
+            "parameters": {
+                "properties": {
+                    "items": {"type": "array", "items": {"type": "object"}},
+                    "message": {"type": "string"}
+                }
+            }
+        });
+
+        let out = env
+            .get_template("t")
+            .unwrap()
+            .render(context! { tool => tool })
+            .unwrap();
+
+        assert!(out.contains("items=array;"));
+        assert!(out.contains("message=string;"));
+    }
+
+    #[test]
+    fn test_minijinja_parses_midchain_dotted_integer_lookup() {
+        let chat_template: ChatTemplate = serde_json::from_value(serde_json::json!({
+            "chat_template": r#"{{ m.content.0.type }} {{ "1.5.10" }}"#,
+        }))
+        .unwrap();
+
+        let formatter =
+            HfTokenizerConfigJsonFormatter::new(chat_template, ContextMixins::new(&[])).unwrap();
+
+        let result = formatter
+            .env
+            .get_template("default")
+            .unwrap()
+            .render(context! {
+                m => json!({
+                    "content": [
+                        {
+                            "type": "tool_reference"
+                        }
+                    ]
+                })
+            })
+            .unwrap();
+
+        assert_eq!(result, "tool_reference 1.5.10");
+    }
+
+    fn render_hf(template: &str, ctx: Value) -> String {
+        let chat_template: ChatTemplate =
+            serde_json::from_value(json!({ "chat_template": template })).unwrap();
+        let formatter =
+            HfTokenizerConfigJsonFormatter::new(chat_template, ContextMixins::new(&[])).unwrap();
+        let template = formatter.env.get_template("default").unwrap();
+        template.render(ctx).unwrap()
+    }
+
+    /// HF's `tojson` is `json.dumps`, which writes floats as Python `repr`.
+    #[test]
+    fn test_tojson_formats_floats_like_python() {
+        let obj = json!({"a": 1e-6, "b": 0.00001, "c": 1e16, "d": 1.5e-7, "e": 0.1, "f": 1.0, "g": 123.456});
+        assert_eq!(
+            render_hf("{{ v | tojson }}", context! { v => obj }),
+            r#"{"a": 1e-06, "b": 1e-05, "c": 1e+16, "d": 1.5e-07, "e": 0.1, "f": 1.0, "g": 123.456}"#
+        );
+        assert_eq!(
+            render_hf(
+                "{{ v | tojson(indent=2) }}",
+                context! { v => json!({"a": 1e-6, "b": [1e16, 2]}) }
+            ),
+            "{\n  \"a\": 1e-06,\n  \"b\": [\n    1e+16,\n    2\n  ]\n}"
+        );
+    }
+
+    #[test]
+    fn test_string_methods_use_python_whitespace() {
+        let template = "[{{ s.strip() }}][{{ s | trim }}][{{ s.lstrip() }}][{{ s.rstrip() }}]\
+            [{{ s.split() | join(',') }}][{{ s.splitlines() | length }}]\
+            [{% if s.isspace() %}space{% endif %}][{% if ''.isspace() %}empty{% endif %}]\
+            [{{ s.strip(' ') }}][{{ s.split('n') | length }}]";
+        assert_eq!(
+            render_hf(template, context! { s => "\u{1c} answer \u{1f}" }),
+            "[answer][answer][answer \u{1f}][\u{1c} answer][answer][2][][]\
+             [\u{1c} answer \u{1f}][2]"
+        );
+    }
+
+    #[test]
+    fn test_strip_preserves_string_safety() {
+        for (method, expected) in [
+            ("strip", "<b> &|&lt;b&gt; &amp;"),
+            ("lstrip", "<b> & \u{1f}|&lt;b&gt; &amp; \u{1f}"),
+            ("rstrip", "\u{1c} <b> &|\u{1c} &lt;b&gt; &amp;"),
+        ] {
+            for args in ["", "none"] {
+                let template = format!(
+                    "{{{{ (s | safe).{method}({args}) | escape }}}}|\
+                     {{{{ s.{method}({args}) | escape }}}}"
+                );
+                assert_eq!(
+                    render_hf(&template, context! { s => "\u{1c} <b> & \u{1f}" }),
+                    expected,
+                    "{method}({args})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_preserves_string_safety() {
+        for (args, expected) in [
+            ("", "[<b>][&][hi]|[&lt;b&gt;][&amp;][hi]"),
+            ("none", "[<b>][&][hi]|[&lt;b&gt;][&amp;][hi]"),
+            ("none, -1", "[<b>][&][hi]|[&lt;b&gt;][&amp;][hi]"),
+            ("none, 1", "[<b>][& hi]|[&lt;b&gt;][&amp; hi]"),
+            ("none, 0", "[<b> & hi]|[&lt;b&gt; &amp; hi]"),
+            ("' '", "[<b>][&][hi]|[&lt;b&gt;][&amp;][hi]"),
+        ] {
+            let template = format!(
+                "{{% for part in (s | safe).split({args}) %}}[{{{{ part | escape }}}}]{{% endfor %}}|\
+                 {{% for part in s.split({args}) %}}[{{{{ part | escape }}}}]{{% endfor %}}"
+            );
+            assert_eq!(
+                render_hf(&template, context! { s => "<b> & hi" }),
+                expected,
+                "split({args})"
+            );
+        }
+        assert_eq!(
+            render_hf(
+                "{{ (s | safe).split()[0] | escape }}|{{ s.split()[0] | escape }}",
+                context! { s => "\u{1c}<b>\u{1f}hi" }
+            ),
+            "<b>|&lt;b&gt;"
+        );
+    }
+
+    #[test]
+    fn test_splitlines_preserves_string_safety() {
+        let template = "{% for part in (s | safe).splitlines() %}[{{ part | escape }}]{% endfor %}|\
+            {% for part in s.splitlines() %}[{{ part | escape }}]{% endfor %}";
+        assert_eq!(
+            render_hf(template, context! { s => "<b>\r\n&\u{2028}hi" }),
+            "[<b>][&][hi]|[&lt;b&gt;][&amp;][hi]"
+        );
+    }
+
+    /// HF prints `{{ x }}` and `x | string` with Python `str`, which spells floats as `repr`.
+    #[test]
+    fn test_output_formats_floats_like_python() {
+        let values = vec![
+            Value::from(1e-6),
+            Value::from(1e16),
+            Value::from(f64::NAN),
+            Value::from(f64::INFINITY),
+            Value::from(f64::NEG_INFINITY),
+            Value::from(1.0),
+            Value::from(3),
+            Value::from("a<b&c"),
+            Value::from(true),
+        ];
+        for template in [
+            "{% for v in vs %}{{ v }}|{% endfor %}",
+            "{% for v in vs %}{{ v | string }}|{% endfor %}",
+        ] {
+            assert_eq!(
+                render_hf(template, context! { vs => values.clone() }),
+                "1e-06|1e+16|nan|inf|-inf|1.0|3|a<b&c|True|"
+            );
+        }
+    }
+}

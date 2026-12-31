@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [workspace]
+exclude = ["lib/vendor"]
 members = [
     "lib/frontend/llm",
     "lib/frontend/protocols",
@@ -307,3 +308,9 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
+
+[patch.crates-io]
+dynamo-parsers = { path = "lib/vendor/frontend-crates/parsers" }
+dynamo-parsers-v2 = { path = "lib/vendor/frontend-crates/parsers-v2" }
+dynamo-renderer = { path = "lib/vendor/frontend-crates/renderer" }
+dynamo-structural-tag = { path = "lib/vendor/frontend-crates/structural-tag" }

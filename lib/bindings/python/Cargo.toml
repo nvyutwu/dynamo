@@ -178,3 +178,9 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 inherits = "release"
 debug = true
 strip = false
+
+[patch.crates-io]
+dynamo-parsers = { path = "../../vendor/frontend-crates/parsers" }
+dynamo-parsers-v2 = { path = "../../vendor/frontend-crates/parsers-v2" }
+dynamo-renderer = { path = "../../vendor/frontend-crates/renderer" }
+dynamo-structural-tag = { path = "../../vendor/frontend-crates/structural-tag" }
