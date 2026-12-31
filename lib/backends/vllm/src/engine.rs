@@ -50,6 +50,9 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    /// Fallback KV block hash lookahead token count when vLLM omits
+    /// `ServerInfo.num_hash_lookahead_tokens` (vLLM < 0.36).
+    hash_lookahead_tokens_fallback: Option<u32>,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -71,6 +74,10 @@ pub struct VllmEngineOptions {
     /// metadata. It includes tensor, pipeline, prefill-context, and data
     /// parallelism.
     pub rl_world_size: Option<NonZeroU32>,
+    /// Fallback KV block hash lookahead token count for vLLM versions before
+    /// 0.36 that omit `ServerInfo.num_hash_lookahead_tokens`. Ignored when
+    /// vLLM reports the field.
+    pub hash_lookahead_tokens: Option<u32>,
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
@@ -93,6 +100,7 @@ impl VllmEngineOptions {
             transport: GrpcTransportConfig::default(),
             http_endpoint: None,
             rl_world_size: None,
+            hash_lookahead_tokens: None,
             structural_tag: None,
             worker: WorkerConfig::default(),
         }
@@ -144,6 +152,7 @@ impl VllmEngine {
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
             engine_gates_reasoning: false,
+            hash_lookahead_tokens_fallback: None,
         }
     }
 
@@ -171,6 +180,7 @@ impl VllmEngine {
             transport,
             http_endpoint: _,
             rl_world_size,
+            hash_lookahead_tokens,
             structural_tag,
             worker,
         } = options;
@@ -227,6 +237,7 @@ impl VllmEngine {
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
+        engine.hash_lookahead_tokens_fallback = hash_lookahead_tokens;
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
@@ -772,7 +783,8 @@ impl LLMEngine for VllmEngine {
         let (model, server) = client.discover(startup_deadline).await?;
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
-        let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
+        let mut engine_config = observed
+            .engine_config_with_hash_lookahead(!self.mode.is_encode(), self.hash_lookahead_tokens_fallback)?;
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.

@@ -220,9 +220,18 @@ impl DiscoveredModel {
             .map_err(|error| client::protocol_error(error.to_string()))
     }
 
+    #[cfg(test)]
     pub(crate) fn engine_config(
         &self,
         enable_kv_routing: bool,
+    ) -> Result<EngineConfig, DynamoError> {
+        self.engine_config_with_hash_lookahead(enable_kv_routing, None)
+    }
+
+    pub(crate) fn engine_config_with_hash_lookahead(
+        &self,
+        enable_kv_routing: bool,
+        hash_lookahead_tokens_fallback: Option<u32>,
     ) -> Result<EngineConfig, DynamoError> {
         let parallelism = self.server.parallelism.as_ref();
         let kv_cache_block_size = if enable_kv_routing {
@@ -269,8 +278,13 @@ impl DiscoveredModel {
                 max_gpu_lora_count: self.supports_lora().then_some(self.max_loras()),
                 data_parallel_size: parallelism.map(|_| self.data_parallel_size_local()),
                 data_parallel_start_rank: parallelism.map(|_| self.data_parallel_range.start),
-                // vLLM before 0.36 does not report it (vllm-project/vllm#72932).
-                hash_lookahead_tokens: self.server.num_hash_lookahead_tokens.unwrap_or(0),
+                // vLLM before 0.36 does not report it (vllm-project/vllm#72932);
+                // allow an explicit CLI/env fallback when omitted.
+                hash_lookahead_tokens: self
+                    .server
+                    .num_hash_lookahead_tokens
+                    .or(hash_lookahead_tokens_fallback)
+                    .unwrap_or(0),
                 ..Default::default()
             }),
         })
@@ -769,16 +783,24 @@ mod tests {
 
     #[test]
     fn registers_the_reported_hash_lookahead() {
-        for (reported, registered) in [(Some(2), 2), (None, 0)] {
+        for (reported, fallback, registered) in [
+            (Some(2), None, 2),
+            (Some(2), Some(3), 2),
+            (None, Some(3), 3),
+            (None, None, 0),
+        ] {
             let mut server = server_info();
             server.num_hash_lookahead_tokens = reported;
             let llm = DiscoveredModel::from_proto(model_info(), server)
                 .unwrap()
-                .engine_config(true)
+                .engine_config_with_hash_lookahead(true, fallback)
                 .unwrap()
                 .llm
                 .expect("LLM registration");
-            assert_eq!(llm.hash_lookahead_tokens, registered, "{reported:?}");
+            assert_eq!(
+                llm.hash_lookahead_tokens, registered,
+                "reported={reported:?} fallback={fallback:?}"
+            );
         }
     }
 
