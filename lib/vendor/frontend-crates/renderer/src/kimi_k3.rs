@@ -41,7 +41,8 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// `image_prompts` is the model author's hook for exactly this choice, and
 /// `<|kimi_image_placeholder|>` is only its `None` fallback.
 const MEDIA_PAD: &str = "<|media_pad|>";
-const VALID_THINKING_EFFORTS: &[&str] = &["low", "high", "max"];
+const K3_THINKING_EFFORTS: &[&str] = &["low", "high", "max"];
+const K31_THINKING_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
 
 #[derive(Debug, Clone, Copy)]
 enum KimiVersion {
@@ -63,7 +64,7 @@ impl KimiK3Formatter {
         }
     }
 
-    /// K3.1 shares the K3 encoding and thinking-effort values.
+    /// K3.1 shares the K3 encoding and also accepts the `medium` thinking effort.
     pub fn new_k31(exclude_tools_when_tool_choice_none: bool) -> Self {
         Self {
             version: KimiVersion::K31,
@@ -115,16 +116,16 @@ impl KimiK3Formatter {
         } else {
             None
         };
-        let model_name = match self.version {
-            KimiVersion::K3 => "Kimi K3",
-            KimiVersion::K31 => "Kimi K3.1",
+        let (model_name, valid_efforts) = match self.version {
+            KimiVersion::K3 => ("Kimi K3", K3_THINKING_EFFORTS),
+            KimiVersion::K31 => ("Kimi K3.1", K31_THINKING_EFFORTS),
         };
         if let Some(thinking_effort) = thinking_effort
-            && !VALID_THINKING_EFFORTS.contains(&thinking_effort)
+            && !valid_efforts.contains(&thinking_effort)
         {
             return Err(PromptRenderError::invalid_request(format!(
                 "Unsupported {model_name} thinking_effort={thinking_effort:?}; supported values are {}",
-                VALID_THINKING_EFFORTS.join(", ")
+                valid_efforts.join(", ")
             ))
             .into());
         }
@@ -1541,29 +1542,18 @@ mod tests {
     }
 
     #[test]
-    fn k31_rejects_medium_effort_like_current_checkpoint() {
+    fn k31_accepts_medium_effort() {
         let crate::PromptFormatter::OAI(formatter) = crate::template::kimi_k3_formatter_for(
             &Some("kimi_k31".to_string()),
             "served-name",
             true,
         )
         .unwrap();
-        // Reference: encoding_k3.py at checkpoint revision d9e99b07.
         for key in ["thinking_effort", "reasoning_effort"] {
             let mut request = Request::new(json!([{"role": "user", "content": "Hello"}]));
             request.args.insert(key.to_string(), json!("medium"));
-            let error = formatter.render(&request).unwrap_err();
-            let message = invalid_request_message(&error);
-            assert!(
-                message.contains("thinking_effort=\"medium\""),
-                "{key}: {message}"
-            );
-            assert!(
-                message.contains("supported values are low, high, max"),
-                "{message}"
-            );
-            let prompt_error = formatter.render_prompt(&request).err().unwrap();
-            assert_eq!(invalid_request_message(&prompt_error), message, "{key}");
+            let prompt = formatter.render(&request).unwrap();
+            assert!(prompt.contains("thinking_effort=medium`"), "{key}: {prompt}");
         }
     }
 
@@ -1587,7 +1577,7 @@ mod tests {
             let mut request = Request::new(json!([{"role": "user", "content": "Hello"}]));
             request
                 .args
-                .insert("thinking_effort".to_string(), json!("medium"));
+                .insert("thinking_effort".to_string(), json!("invalid"));
             let error = formatter.render(&request).unwrap_err();
             let message = invalid_request_message(&error);
             assert!(
@@ -1621,7 +1611,7 @@ mod tests {
             assert!(message.contains("Kimi K3.1"), "{message}");
             assert!(message.contains("invalid"), "{message}");
             assert!(
-                message.contains("supported values are low, high, max"),
+                message.contains("supported values are low, medium, high, max"),
                 "{message}"
             );
         }
