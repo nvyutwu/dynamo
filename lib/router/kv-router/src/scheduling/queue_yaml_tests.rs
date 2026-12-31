@@ -835,3 +835,82 @@ policy_classes:
     assert_eq!(rejection.limit, 1);
     assert_eq!(queue.pending_count(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn max_queue_wait_expires_requests_without_changing_wspt_order() {
+    async fn drain_order(max_queue_wait: Option<Duration>) -> Vec<&'static str> {
+        let profile = policy_profile(
+            r#"
+default_policy_class: standard
+policy_classes:
+  - name: standard
+    quantum: 8192
+    queue_policy: wspt
+    prefill_busy_threshold_frac: 1.0
+    request_queue_limit_per_worker: 8
+"#,
+        )
+        .with_default_queue_bounds(Some(3), max_queue_wait);
+        let (queue, slots) = make_queue_with_profile(1, 16, 64, profile);
+        let (active, active_rx) = make_request("active", 128);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+
+        let mut waiting = Vec::new();
+        for (id, isl_tokens) in [("long", 512), ("short", 128), ("medium", 256)] {
+            let (request, rx) = make_request(id, isl_tokens);
+            queue.enqueue(request).await;
+            waiting.push((id, rx));
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        assert_eq!(queue.pending_count(), 3);
+
+        let mut order = Vec::new();
+        let mut running = "active";
+        while !waiting.is_empty() {
+            slots
+                .mark_prefill_completed(&running.to_string(), decay_now())
+                .unwrap();
+            slots.free(&running.to_string(), decay_now()).unwrap();
+            queue.update().await;
+            let admitted = waiting
+                .iter_mut()
+                .position(|(_, rx)| matches!(rx.try_recv(), Ok(Ok(_))))
+                .expect("a freed worker admits one queued request");
+            running = waiting.remove(admitted).0;
+            order.push(running);
+        }
+        order
+    }
+
+    let unbounded = drain_order(None).await;
+    assert_eq!(unbounded, ["short", "medium", "long"]);
+    assert_eq!(drain_order(Some(Duration::from_secs(30))).await, unbounded);
+
+    let profile = policy_profile(
+        r#"
+policy_classes:
+  - name: standard
+    quantum: 8192
+    queue_policy: wspt
+    prefill_busy_threshold_frac: 1.0
+    max_queue_wait_ms: 500
+"#,
+    );
+    let (queue, _slots) = make_queue_with_profile(1, 16, 64, profile);
+    let (active, active_rx) = make_request("active", 128);
+    queue.enqueue(active).await;
+    active_rx.await.unwrap().unwrap();
+    let (expired, expired_rx) = make_request("expired", 128);
+    queue.enqueue(expired).await;
+    let error = expired_rx.await.unwrap().unwrap_err();
+    let KvSchedulerError::QueueRejected(rejection) = error else {
+        panic!("expected queue rejection, got {error:?}");
+    };
+    assert_eq!(
+        rejection.limit_kind,
+        dynamo_admission::QueueLimitKind::MaxWaitMs
+    );
+    assert_eq!(rejection.limit, 500);
+    assert_eq!(queue.pending_count(), 0);
+}

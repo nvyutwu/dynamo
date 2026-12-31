@@ -1733,6 +1733,64 @@ mod tests {
     }
 
     #[test]
+    fn policy_file_queue_limits_win_over_queue_bound_settings() {
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        let path = policy_file.path().to_str().unwrap();
+        let class = |extra: &str, values: &[(&str, &str)]| {
+            std::fs::write(
+                path,
+                format!(
+                    r#"
+worker_selection:
+  prefill:
+    type: dynamo-two-tier-cost-fn
+    parameters:
+      cache_threshold: 0.0
+      balance_abs_threshold: 1000000
+      balance_rel_threshold: 1.1
+  decode:
+    type: dynamo-default-cost-fn
+default_policy_class: standard
+policy_classes:
+  - name: standard
+    quantum: 8192
+    queue_policy: wspt
+    prefill_busy_threshold_frac: 1.0
+{extra}"#
+                ),
+            )
+            .unwrap();
+            let mut settings = vec![("DYN_ROUTER_POLICY_CONFIG", path)];
+            settings.extend_from_slice(values);
+            let config = config_from_values(&settings);
+            config.validate().unwrap();
+            config.policy_profile(None).unwrap().default_class().clone()
+        };
+        let env = [
+            ("DYN_ROUTER_MAX_PENDING_PER_WORKER", "3"),
+            ("DYN_ROUTER_MAX_QUEUE_WAIT_MS", "120000"),
+        ];
+
+        let limited = "    request_queue_limit_per_worker: 8\n";
+        let unset = class(limited, &[]);
+        assert_eq!(unset.name, "standard");
+        assert_eq!(unset.queue_policy, RouterQueuePolicy::Wspt);
+        assert_eq!(unset.request_queue_limit_per_worker, Some(8));
+        assert_eq!(unset.max_queue_wait, Some(Duration::from_secs(30)));
+        assert_eq!(unset.slo_ttft_ms, None);
+
+        let overridden = class(limited, &env);
+        assert_eq!(overridden.request_queue_limit_per_worker, Some(8));
+        assert_eq!(overridden.max_queue_wait, Some(Duration::from_secs(120)));
+
+        let explicit = class(&format!("{limited}    max_queue_wait_ms: 5000\n"), &env);
+        assert_eq!(explicit.max_queue_wait, Some(Duration::from_secs(5)));
+
+        let unlimited = class("", &env);
+        assert_eq!(unlimited.request_queue_limit_per_worker, Some(3));
+    }
+
+    #[test]
     fn queue_bounds_serde_round_trip_skips_defaults() {
         let default_json = serde_json::to_value(KvRouterConfig::default()).unwrap();
         assert!(default_json.get("router_max_pending_per_worker").is_none());
