@@ -5,7 +5,17 @@ use super::*;
 use crate::test_fixtures::*;
 use dynamo_backend_common::engine::RoutingHints;
 use dynamo_backend_common::{BackendError, ErrorType, SamplingOptions, StopConditions};
+use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs;
+use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 use serde_json::json;
+
+fn build_generate_request(
+    request: PreprocessedRequest,
+    request_id: String,
+    mode: DisaggregationMode,
+) -> Result<pb::GenerateRequest, DynamoError> {
+    super::build_generate_request(request, request_id, mode, true)
+}
 
 fn assert_invalid(error: DynamoError) {
     assert_eq!(
@@ -121,12 +131,10 @@ fn plugin_projects_kv_transfer() {
             "kv_transfer_params": {"remote_engine_id": "caller"}
         }));
         let wire = build_generate_request(request, "native".into(), mode).unwrap();
-        let kv = struct_to_json_v14(
-            wire.kv.unwrap().kv_transfer_params.unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS,
-        )
-        .unwrap();
+        let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding else {
+            panic!("missing kv_transfer_params");
+        };
+        let kv = struct_to_json_v14(kv_struct, PEER, KV_TRANSFER_PARAMS).unwrap();
         assert_eq!(kv["remote_engine_id"], "caller");
         if mode.is_prefill() {
             assert_eq!(kv["do_remote_decode"], true);
@@ -257,9 +265,9 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
         assert_eq!(
             wire.decoding,
             Some(pb::DecodingParameters {
-                presence_penalty: 0.0,
-                frequency_penalty: 0.0,
-                repetition_penalty: 0.0,
+                presence_penalty: explicit.then_some(0.0),
+                frequency_penalty: explicit.then_some(0.0),
+                repetition_penalty: explicit.then_some(0.0),
                 ..Default::default()
             })
         );
@@ -386,13 +394,12 @@ fn native_handoff_ports_and_opaque_payloads_are_preserved() {
                 DisaggregationMode::Decode,
             )
             .unwrap();
+            let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding
+            else {
+                panic!("missing kv_transfer_params");
+            };
             assert_eq!(
-                struct_to_json_v14(
-                    wire.kv.unwrap().kv_transfer_params.unwrap(),
-                    PEER,
-                    KV_TRANSFER_PARAMS
-                )
-                .unwrap(),
+                struct_to_json_v14(kv_struct, PEER, KV_TRANSFER_PARAMS).unwrap(),
                 expected_handoff
             );
         }
@@ -412,19 +419,17 @@ fn vllm_extensions_preserve_native_fields() {
     assert_eq!(sampling.seed, Some(123));
     let decoding = sent.decoding.as_ref().unwrap();
     assert!(matches!(
-        decoding.structured_output,
-        Some(pb::decoding_parameters::StructuredOutput::Json(_))
+        decoding.legacy_structured_output,
+        Some(pb::decoding_parameters::LegacyStructuredOutput::Json(_))
     ));
     let kv = sent.kv.as_ref().unwrap();
     assert!(kv.bypass_prefix_cache);
     assert_eq!(kv.cache_salt, "dynamo-cache-salt:cache-salt");
+    let Some(KvTransferParams(kv_struct)) = kv.kv_transfer_params_encoding.clone() else {
+        panic!("missing kv_transfer_params");
+    };
     assert_eq!(
-        struct_to_json_v14(
-            kv.kv_transfer_params.clone().unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS
-        )
-        .unwrap(),
+        struct_to_json_v14(kv_struct, PEER, KV_TRANSFER_PARAMS).unwrap(),
         json!({"connector_data": {"values": [1, true, null]}})
     );
 }
@@ -568,8 +573,11 @@ fn reasoning_parser_kwargs_ignore_keys_the_gate_cannot_carry() {
         .unwrap()
         .engine_reasoning_gate
         .unwrap();
+    let Some(ChatTemplateKwargs(kwargs)) = gate.chat_template_kwargs_encoding else {
+        panic!("missing chat_template_kwargs");
+    };
     assert_eq!(
-        gate.chat_template_kwargs.unwrap().fields["enable_thinking"].kind,
+        kwargs.fields["enable_thinking"].kind,
         Some(prost_types_v14::value::Kind::BoolValue(false))
     );
 }
@@ -592,7 +600,7 @@ fn sampling_passthrough_reaches_decoding_parameters() {
 
 #[test]
 fn guide_variants_preserve_type_and_payload() {
-    use pb::decoding_parameters::StructuredOutput;
+    use pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
     for (guide, expected) in [
         (
             GuidedDecodingOptions {
@@ -625,7 +633,7 @@ fn guide_variants_preserve_type_and_payload() {
                 choice: Some(vec!["yes".into(), "no".into()]),
                 ..Default::default()
             },
-            StructuredOutput::Choice(pb::decoding_parameters::StringChoices {
+            StructuredOutput::Choice(pb::structured_output::StringChoices {
                 choices: vec!["yes".into(), "no".into()],
             }),
         ),
@@ -648,7 +656,10 @@ fn guide_variants_preserve_type_and_payload() {
         request.sampling_options.guided_decoding = Some(guide);
         let wire = build_generate_request(request, "guide".into(), DisaggregationMode::Aggregated)
             .unwrap();
-        assert_eq!(wire.decoding.unwrap().structured_output, Some(expected));
+        assert_eq!(
+            wire.decoding.unwrap().legacy_structured_output,
+            Some(expected)
+        );
     }
 }
 
@@ -731,13 +742,11 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
     });
     let wire =
         build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
+    let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding else {
+        panic!("missing kv_transfer_params");
+    };
     assert_eq!(
-        struct_to_json_v14(
-            wire.kv.unwrap().kv_transfer_params.unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS
-        )
-        .unwrap(),
+        struct_to_json_v14(kv_struct, PEER, KV_TRANSFER_PARAMS).unwrap(),
         json!({"remote_engine_id": "prefill-0", "remote_host": "127.0.0.1", "remote_port": "20097", "remote_block_ids": [7, 8]}),
     );
     for value in [None, Some(json!([])), Some(json!("invalid"))] {
@@ -798,7 +807,7 @@ fn canonical_sampling_and_stopping_fields_are_preserved() {
             decoding.frequency_penalty,
             decoding.repetition_penalty
         ),
-        (0.3, 0.4, 1.1),
+        (Some(0.3), Some(0.4), Some(1.1)),
     );
     let stopping = wire.stopping.unwrap();
     assert_eq!((stopping.max_new_tokens, stopping.min_new_tokens), (1, 1));
@@ -918,9 +927,9 @@ fn plugin_sampling_reaches_proto() {
         assert_eq!(sampling.min_p, Some(0.1));
         assert_eq!(sampling.seed, Some(123));
         let decoding = wire.decoding.expect("decoding");
-        assert_eq!(decoding.presence_penalty, 0.3);
-        assert_eq!(decoding.frequency_penalty, 0.4);
-        assert_eq!(decoding.repetition_penalty, 1.1);
+        assert_eq!(decoding.presence_penalty, Some(0.3));
+        assert_eq!(decoding.frequency_penalty, Some(0.4));
+        assert_eq!(decoding.repetition_penalty, Some(1.1));
         assert_eq!(wire.stopping.expect("stopping").stop_token_ids, vec![2]);
     }
 }

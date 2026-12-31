@@ -39,6 +39,7 @@ pub(crate) struct DiscoveredModel {
     pub served_name: String,
     pub supports_multimodal: bool,
     identity: ModelIdentity,
+    reads_kv_hint_json: bool,
     server: pb::ServerInfo,
     data_parallel_range: Range<u32>,
 }
@@ -89,6 +90,11 @@ impl DiscoveredModel {
             served_name,
             supports_multimodal: model.supports_multimodal,
             identity,
+            // vLLM 0.34 and 0.35 also report proto 0.7.0 but lack payload_json.
+            reads_kv_hint_json: server
+                .engine_version
+                .parse::<Version>()
+                .is_ok_and(|version| version.only_release() >= Version::new([0, 36])),
             server,
             data_parallel_range,
         })
@@ -144,6 +150,10 @@ impl DiscoveredModel {
             .engine_version
             .parse::<Version>()
             .is_ok_and(|version| version.only_release() >= Version::new([0, 33]))
+    }
+
+    pub(crate) fn reads_kv_hint_json(&self) -> bool {
+        self.reads_kv_hint_json
     }
 
     pub(crate) fn rl_capabilities(&self) -> Option<&pb::RlCapabilities> {
@@ -210,9 +220,18 @@ impl DiscoveredModel {
             .map_err(|error| client::protocol_error(error.to_string()))
     }
 
+    #[cfg(test)]
     pub(crate) fn engine_config(
         &self,
         enable_kv_routing: bool,
+    ) -> Result<EngineConfig, DynamoError> {
+        self.engine_config_with_hash_lookahead(enable_kv_routing, None)
+    }
+
+    pub(crate) fn engine_config_with_hash_lookahead(
+        &self,
+        enable_kv_routing: bool,
+        hash_lookahead_tokens_fallback: Option<u32>,
     ) -> Result<EngineConfig, DynamoError> {
         let parallelism = self.server.parallelism.as_ref();
         let kv_cache_block_size = if enable_kv_routing {
@@ -259,6 +278,13 @@ impl DiscoveredModel {
                 max_gpu_lora_count: self.supports_lora().then_some(self.max_loras()),
                 data_parallel_size: parallelism.map(|_| self.data_parallel_size_local()),
                 data_parallel_start_rank: parallelism.map(|_| self.data_parallel_range.start),
+                // vLLM before 0.36 does not report it (vllm-project/vllm#72932);
+                // allow an explicit CLI/env fallback when omitted.
+                hash_lookahead_tokens: self
+                    .server
+                    .num_hash_lookahead_tokens
+                    .or(hash_lookahead_tokens_fallback)
+                    .unwrap_or(0),
                 ..Default::default()
             }),
         })
@@ -484,6 +510,19 @@ mod tests {
                 compatible,
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn kv_hint_json_starts_at_vllm_0_36() {
+        // `server_info()` reports vllm-proto 0.7.0, as vLLM 0.35.0 does.
+        for (engine_version, expected) in
+            [("0.35.0", false), ("0.36.0rc0", true), ("test-vllm", false)]
+        {
+            let mut server = server_info();
+            server.engine_version = engine_version.to_string();
+            let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
+            assert_eq!(model.reads_kv_hint_json(), expected, "{engine_version}");
         }
     }
 
@@ -740,6 +779,29 @@ mod tests {
         assert_eq!(llm.total_kv_blocks, Some(2048));
         assert_eq!(llm.data_parallel_size, Some(2));
         assert_eq!(llm.data_parallel_start_rank, Some(0));
+    }
+
+    #[test]
+    fn registers_the_reported_hash_lookahead() {
+        for (reported, fallback, registered) in [
+            (Some(2), None, 2),
+            (Some(2), Some(3), 2),
+            (None, Some(3), 3),
+            (None, None, 0),
+        ] {
+            let mut server = server_info();
+            server.num_hash_lookahead_tokens = reported;
+            let llm = DiscoveredModel::from_proto(model_info(), server)
+                .unwrap()
+                .engine_config_with_hash_lookahead(true, fallback)
+                .unwrap()
+                .llm
+                .expect("LLM registration");
+            assert_eq!(
+                llm.hash_lookahead_tokens, registered,
+                "reported={reported:?} fallback={fallback:?}"
+            );
+        }
     }
 
     #[test]
