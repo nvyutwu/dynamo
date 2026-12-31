@@ -438,6 +438,10 @@ See [Measurement Protocol in the Self-Benchmark Artifact](forward-pass-metrics-t
   Best-effort in-process broadcast capacity.
 </ParamField>
 
+<ParamField path="DYN_REQUEST_TRACE_BLOCK_SIZE" type="integer">
+  Tokens per hash in `request_end` replay data. Defaults to the model's KV cache block size. Does not affect routing. Invalid values log a warning and use the default.
+</ParamField>
+
 <ParamField path="DYN_REQUEST_TRACE_NATS_SUBJECT" type="string" default="dynamo.request_trace.v1">
   Subject used by the `nats` sink.
 </ParamField>

@@ -111,6 +111,7 @@ pub struct RequestTracePolicy {
     pub s3_flush_interval_ms: u64,
     /// Lowest-cost candidates retained per `router_selection` record; `0` keeps all.
     pub router_selection_top_k: usize,
+    pub block_size: Option<usize>,
 }
 
 impl RequestTracePolicy {
@@ -277,6 +278,22 @@ fn load_from_env() -> RequestTracePolicy {
         s3_roll_uncompressed_bytes,
         s3_flush_interval_ms,
         router_selection_top_k,
+        block_size: load_block_size(),
+    }
+}
+
+fn load_block_size() -> Option<usize> {
+    let value = env_trimmed(env_request_trace::DYN_REQUEST_TRACE_BLOCK_SIZE)?;
+    match value.parse::<u32>() {
+        Ok(size) if size > 0 => Some(size as usize),
+        _ => {
+            tracing::warn!(
+                env = env_request_trace::DYN_REQUEST_TRACE_BLOCK_SIZE,
+                %value,
+                "request trace: block size must be a positive integer; using the model's KV cache block size"
+            );
+            None
+        }
     }
 }
 
@@ -468,6 +485,7 @@ mod tests {
         env_request_trace::DYN_REQUEST_TRACE_OUTPUT_PATH,
         env_request_trace::DYN_REQUEST_TRACE_FILE_FORMAT,
         env_request_trace::DYN_REQUEST_TRACE_CAPACITY,
+        env_request_trace::DYN_REQUEST_TRACE_BLOCK_SIZE,
         env_request_trace::DYN_REQUEST_TRACE_RECORDS,
         env_request_trace::DYN_REQUEST_TRACE_NATS_SUBJECT,
         env_request_trace::DYN_REQUEST_TRACE_OTEL_MAX_PAYLOAD_BYTES,
@@ -568,6 +586,35 @@ mod tests {
                 assert_eq!(policy.file_path.as_deref(), Some(DEFAULT_FILE_PATH));
             },
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn block_size_accepts_positive_integers_only() {
+        with_request_trace_env(&[(env_request_trace::DYN_REQUEST_TRACE, "1")], || {
+            assert_eq!(load_from_env().block_size, None);
+        });
+        for (value, expected) in [
+            ("128", Some(128)),
+            (" 128 ", Some(128)),
+            ("", None),
+            ("0", None),
+            ("-128", None),
+            ("128k", None),
+            ("4294967296", None),
+        ] {
+            with_request_trace_env(
+                &[
+                    (env_request_trace::DYN_REQUEST_TRACE, "1"),
+                    (env_request_trace::DYN_REQUEST_TRACE_BLOCK_SIZE, value),
+                ],
+                || {
+                    let policy = load_from_env();
+                    assert_eq!(policy.block_size, expected, "{value:?}");
+                    assert!(policy.emit_request_end_records(), "{value:?}");
+                },
+            );
+        }
     }
 
     #[test]

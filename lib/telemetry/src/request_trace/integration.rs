@@ -62,14 +62,15 @@ pub fn build_request_end_trace_state(
     common_request: &PreprocessedRequest,
     tracker: &Option<Arc<RequestTracker>>,
     context: &Context<()>,
-    trace_block_size: usize,
+    kv_cache_block_size: usize,
 ) -> Option<RequestEndTraceState> {
+    let policy = super::policy();
     build_request_end_trace_state_for_policy(
         common_request,
         tracker,
         context,
-        trace_block_size,
-        super::policy().emit_request_end_records(),
+        policy.block_size.unwrap_or(kv_cache_block_size),
+        policy.emit_request_end_records(),
     )
 }
 

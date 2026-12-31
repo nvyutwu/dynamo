@@ -19,6 +19,7 @@ one or more sinks. For the capture and replay workflow, see
 | `DYN_REQUEST_TRACE_FILE_PATH` | `/tmp/dynamo-request-trace` | Path or prefix | Literal path for `jsonl`; segment prefix for `jsonl_gz`. |
 | `DYN_REQUEST_TRACE_FILE_FORMAT` | `jsonl_gz` | `jsonl`, `jsonl_gz` | File encoding and rotation mode. |
 | `DYN_REQUEST_TRACE_CAPACITY` | `1024` | Positive integer | Best-effort in-process broadcast capacity. |
+| `DYN_REQUEST_TRACE_BLOCK_SIZE` | Model KV cache block size | Positive integer | Tokens per hash in `replay.input_sequence_hashes`. Does not affect routing. Invalid values log a warning and use the default. Replay rejects inputs that mix block sizes. |
 | `DYN_REQUEST_TRACE_NATS_SUBJECT` | `dynamo.request_trace.v1` | NATS subject | Subject used by the `nats` sink. |
 | `DYN_REQUEST_TRACE_OTEL_MAX_PAYLOAD_BYTES` | `4194304` | Positive integer bytes | Maximum serialized OTLP payload attribute. Oversized payloads emit an incomplete marker. |
 | `DYN_REQUEST_TRACE_FILE_BUFFER_BYTES` | `1048576` | Integer bytes | File batching threshold. |

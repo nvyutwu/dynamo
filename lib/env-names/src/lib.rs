@@ -691,6 +691,8 @@ pub mod llm {
         /// In-process trace bus capacity.
         pub const DYN_REQUEST_TRACE_CAPACITY: &str = "DYN_REQUEST_TRACE_CAPACITY";
 
+        pub const DYN_REQUEST_TRACE_BLOCK_SIZE: &str = "DYN_REQUEST_TRACE_BLOCK_SIZE";
+
         /// Request trace record selection. Comma-separated values: `request_end`,
         /// `request_payload`, `tool`.
         pub const DYN_REQUEST_TRACE_RECORDS: &str = "DYN_REQUEST_TRACE_RECORDS";
