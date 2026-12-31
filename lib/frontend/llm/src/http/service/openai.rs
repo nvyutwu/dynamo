@@ -10170,7 +10170,10 @@ mod tests {
         guard.mark_error_from_response(&error_response);
         let logged = guard.error_message().expect("validation message is kept");
         assert_eq!(logged, error_response.1.message());
-        assert!(logged.contains("Messages array cannot be empty"), "{logged}");
+        assert!(
+            logged.contains("Messages array cannot be empty"),
+            "{logged}"
+        );
     }
 
     #[test]
@@ -13688,7 +13691,9 @@ mod input_modality_protocol_tests {
     use dynamo_model_card::local_model::runtime_config::INPUT_MODALITY_LIMITS_RUNTIME_KEY;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_preprocessor::OpenAIPreprocessor;
-    use dynamo_runtime::pipeline::{AsyncEngine, Context, ManyOut, Operator, SingleIn, async_trait};
+    use dynamo_runtime::pipeline::{
+        AsyncEngine, Context, ManyOut, Operator, SingleIn, async_trait,
+    };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13747,7 +13752,7 @@ mod input_modality_protocol_tests {
                     json!({"type":"video_url","video_url":{"url":"https://must-not-fetch.invalid/video"}}),
                 ),
             ] {
-                let (error,calls)=actual_input_modality_rejection(streaming,part).await;
+                let (error, calls) = actual_input_modality_rejection(streaming, part).await;
                 let response = ErrorMessage::from_anyhow(error, "Failed to generate completions");
                 assert_eq!(response.0, StatusCode::BAD_REQUEST);
                 assert!(

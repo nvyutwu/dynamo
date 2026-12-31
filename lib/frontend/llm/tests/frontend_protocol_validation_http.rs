@@ -1751,7 +1751,10 @@ async fn validation_rejection_reason_is_logged_on_request_completed() {
         .unwrap_or_else(|| panic!("no validation `request completed` line in:\n{text}"));
     let fields = &serde_json::from_str::<Value>(line).unwrap()["fields"];
     // The generic detail stays for existing queries; the reason is a new field.
-    assert_eq!(fields["error_detail"], "invalid request parameters", "{line}");
+    assert_eq!(
+        fields["error_detail"], "invalid request parameters",
+        "{line}"
+    );
     let message = fields["error_message"]
         .as_str()
         .unwrap_or_else(|| panic!("no error_message field: {line}"));

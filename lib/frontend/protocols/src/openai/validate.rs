@@ -566,9 +566,7 @@ pub fn validate_stop_token_id_count(
 //
 
 /// Validates messages array
-pub fn validate_messages(
-    messages: &[ChatCompletionRequestMessage],
-) -> Result<(), anyhow::Error> {
+pub fn validate_messages(messages: &[ChatCompletionRequestMessage]) -> Result<(), anyhow::Error> {
     validate_messages_with_lenient_tool_args(messages, *KIMI_K3_LENIENT_TOOL_ARGS)
 }
 
@@ -595,8 +593,7 @@ fn validate_messages_with_lenient_tool_args(
             anyhow::bail!("`messages[{message_index}].tool_call_id` cannot be empty");
         }
         if !lenient_tool_args
-            && let ChatCompletionRequestMessage::Assistant(assistant) =
-                message
+            && let ChatCompletionRequestMessage::Assistant(assistant) = message
             && let Some(tool_calls) = &assistant.tool_calls
         {
             for (tool_call_index, tool_call) in tool_calls.iter().enumerate() {

@@ -75,14 +75,14 @@ use dynamo_frontend_protocols::worker::preprocessor::{
     MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
     PreprocessedRequestBuilder,
 };
+use dynamo_model_card::local_model::runtime_config::{
+    INPUT_MODALITY_LIMITS_RUNTIME_KEY, SGLANG_GENERATE_CAPABILITY, TokenBudget,
+};
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
 use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
     VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
     VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
-};
-use dynamo_model_card::local_model::runtime_config::{
-    INPUT_MODALITY_LIMITS_RUNTIME_KEY, SGLANG_GENERATE_CAPABILITY, TokenBudget,
 };
 use dynamo_model_card::media_config::MediaDecoder;
 #[cfg(feature = "mm-routing")]
@@ -2392,8 +2392,7 @@ mod k3_generation_stub_tests {
     fn native_renderer_generation_metadata_controls_stub_accounting() {
         use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 
-        let formatter =
-            dynamo_renderer::kimi_k3::KimiK3Formatter::new_k31(false);
+        let formatter = dynamo_renderer::kimi_k3::KimiK3Formatter::new_k31(false);
         for (thinking, channel) in [(true, "think"), (false, "response")] {
             for add_generation_prompt in [true, false] {
                 let mut request: NvCreateChatCompletionRequest =

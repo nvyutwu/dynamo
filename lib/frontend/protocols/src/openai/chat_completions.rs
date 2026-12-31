@@ -27,8 +27,8 @@ pub mod aggregator;
 pub mod allowed_tools;
 pub mod custom_tools;
 mod delta;
-pub mod tool_call_merge;
 mod tool_argument_bounds;
+pub mod tool_call_merge;
 pub mod tool_parser_v2;
 pub mod unified_parser;
 
