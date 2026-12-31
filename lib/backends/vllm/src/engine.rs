@@ -869,6 +869,10 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
+        // Only a decode leg that pulls transferred KV must reach vLLM so NIXL can
+        // release it. A decode request without a prefill handoff (conditional
+        // disaggregation) prefills locally and cancels like an aggregated one.
+        let defer_request_cancellation = self.mode.is_decode() && request.prefill_result.is_some();
         let mut proto_request = build_generate_request(
             request,
             request_id,
@@ -893,7 +897,6 @@ impl LLMEngine for VllmEngine {
                 .generate_stream(proto_request, data_parallel_rank)
                 .await
         };
-        let defer_request_cancellation = self.mode.is_decode();
         let stopped_ctx = ctx.inner_arc();
         let shutdown = self.cancel.child_token();
         let mut request_cancellation = Box::pin(async move { stopped_ctx.stopped().await });
