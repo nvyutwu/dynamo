@@ -401,7 +401,7 @@ fn all_eligible_workers_full<C: WorkerConfigLike>(
             WorkerLoadInput::from_observed(worker_loads.get(worker), WorkerLoadProjection::default);
         if config
             .max_num_seqs()
-            .is_some_and(|slots| load.active_requests() as u64 >= slots)
+            .is_some_and(|slots| slots > 0 && load.active_requests() as u64 >= slots)
         {
             return false;
         }

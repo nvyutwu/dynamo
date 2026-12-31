@@ -741,6 +741,7 @@ class KvRouterArgGroup(ArgGroup):
                 "0 rejects instead of queueing. Each frontend replica has its own queue."
             ),
             arg_type=int,
+            env=self.env,
         )
         add_argument(
             g,
@@ -753,6 +754,7 @@ class KvRouterArgGroup(ArgGroup):
                 "queueing is enabled; keep it below the upstream request timeout."
             ),
             arg_type=int,
+            env=self.env,
         )
         add_argument(
             g,
