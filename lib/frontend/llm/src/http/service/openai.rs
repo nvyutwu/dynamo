@@ -10151,13 +10151,16 @@ mod tests {
             common: Default::default(),
             nvext: None,
             chat_template_args: None,
+            preserve_thinking: None,
+            responses_tools: None,
+            chat_template_tools: None,
             thinking: None,
             media_io_kwargs: None,
             return_tokens_as_token_ids: None,
             thinking_token_budget: None,
             unsupported_fields: Default::default(),
         };
-        let error_response = validate_chat_completion_fields_generic(&request)
+        let error_response = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS)
             .expect_err("empty messages must be rejected");
         assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
 

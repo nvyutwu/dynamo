@@ -2321,9 +2321,9 @@ async fn immutable_sampling_http_child() {
                         if path == "/v1/completions" && !enabled {
                             // This harness registers only a chat engine. Verify the
                             // completion adapter directly for accepted requests.
-                            let request: dynamo_llm::protocols::openai::completions::NvCreateCompletionRequest =
+                            let request: dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest =
                                 serde_json::from_value(body).unwrap();
-                            dynamo_llm::engines::ValidateRequest::validate(&request).unwrap();
+                            dynamo_frontend_protocols::ValidateRequest::validate(&request).unwrap();
                             continue;
                         }
                         let response = post_json(&svc, path, body).await;
